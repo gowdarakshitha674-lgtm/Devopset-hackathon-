@@ -1,0 +1,96 @@
+/**
+ * Security Rules Adversarial Verification Suite ("Dirty Dozen")
+ * Documents expected PERMISSION_DENIED payloads for @firebase/rules-unit-testing.
+ */
+export const DIRTY_DOZEN_CASES = [
+  {
+    name: '1. Unauthenticated read on /problems/{id}',
+    auth: null,
+    path: '/problems/prob_001',
+    op: 'get',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '2. Cross-tenant get on /users/{otherUid}',
+    auth: { uid: 'user_b' },
+    path: '/users/user_a',
+    op: 'get',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '3. Cross-tenant list without userId filter on /problems',
+    auth: { uid: 'user_b' },
+    path: '/problems',
+    op: 'list',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '4. Enumeration of /users collection',
+    auth: { uid: 'user_a' },
+    path: '/users',
+    op: 'list',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '5. Identity spoofing on /problems create',
+    auth: { uid: 'user_a' },
+    path: '/problems/prob_spoof',
+    op: 'create',
+    payload: { userId: 'user_b', title: 'Spoofed problem' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '6. Shadow field injection (isAdmin: true) on /users/{uid}',
+    auth: { uid: 'user_a' },
+    path: '/users/user_a',
+    op: 'create',
+    payload: { userId: 'user_a', name: 'Alice', email: 'a@example.com', isAdmin: true },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '7. Path/ID poisoning with invalid characters',
+    auth: { uid: 'user_a' },
+    path: '/problems/bad$id',
+    op: 'create',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '8. Orphaned analysis referencing non-existent or foreign problemId',
+    auth: { uid: 'user_a' },
+    path: '/analyses/anal_orphan',
+    op: 'create',
+    payload: { userId: 'user_a', problemId: 'foreign_prob' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '9. Hijacked chat message write under another user conversation',
+    auth: { uid: 'user_b' },
+    path: '/conversations/conv_a/messages/msg_1',
+    op: 'create',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '10. Client timestamp backdating on /savedSolutions create',
+    auth: { uid: 'user_a' },
+    path: '/savedSolutions/sol_1',
+    op: 'create',
+    payload: { createdAt: '2020-01-01T00:00:00Z' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '11. Immutable email mutation on /users/{uid} update',
+    auth: { uid: 'user_a' },
+    path: '/users/user_a',
+    op: 'update',
+    payload: { email: 'hijacked@example.com' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '12. Array size overflow (>20 challenges) on /analyses create',
+    auth: { uid: 'user_a' },
+    path: '/analyses/anal_overflow',
+    op: 'create',
+    payload: { challenges: Array.from({ length: 21 }, (_, i) => `c${i}`) },
+    expected: 'PERMISSION_DENIED',
+  },
+] as const;

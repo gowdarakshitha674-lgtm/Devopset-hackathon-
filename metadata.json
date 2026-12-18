@@ -1,0 +1,8 @@
+{
+  "name": "NOVEXA",
+  "description": "Empowering smarter decisions through innovative technology and AI-driven solutions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

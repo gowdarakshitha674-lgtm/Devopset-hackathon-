@@ -1,0 +1,295 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared security primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidCategory(category) {
+      return category in [
+        'Education',
+        'Technology',
+        'Programming',
+        'Productivity',
+        'Business',
+        'Personal Development',
+        'General Problems'
+      ];
+    }
+
+    function isValidPriority(priority) {
+      return priority in ['Low', 'Medium', 'High', 'Critical'];
+    }
+
+    function isValidUserProfile(data) {
+      return data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 200
+        && data.themePreference in ['dark', 'light']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProblem(data) {
+      return data.problemId is string
+        && isValidId(data.problemId)
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 3
+        && data.title.size() <= 200
+        && data.description is string
+        && data.description.size() >= 10
+        && data.description.size() <= 8000
+        && isValidCategory(data.category)
+        && isValidPriority(data.priority)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAnalysis(data) {
+      return data.analysisId is string
+        && isValidId(data.analysisId)
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.problemId is string
+        && isValidId(data.problemId)
+        && data.problemTitle is string
+        && data.problemTitle.size() >= 1
+        && data.problemTitle.size() <= 200
+        && isValidCategory(data.category)
+        && isValidPriority(data.priority)
+        && data.summary is string
+        && data.summary.size() >= 1
+        && data.summary.size() <= 4000
+        && data.rootCause is string
+        && data.rootCause.size() >= 1
+        && data.rootCause.size() <= 4000
+        && data.challenges is list
+        && data.challenges.size() >= 1
+        && data.challenges.size() <= 20
+        && data.challenges[0] is string
+        && data.solutions is list
+        && data.solutions.size() >= 1
+        && data.solutions.size() <= 15
+        && data.solutions[0] is map
+        && data.recommendedSolution is string
+        && data.recommendedSolution.size() >= 1
+        && data.recommendedSolution.size() <= 4000
+        && data.actionPlan is list
+        && data.actionPlan.size() >= 1
+        && data.actionPlan.size() <= 25
+        && data.actionPlan[0] is string
+        && data.expectedOutcome is string
+        && data.expectedOutcome.size() >= 1
+        && data.expectedOutcome.size() <= 4000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidConversation(data) {
+      return data.conversationId is string
+        && isValidId(data.conversationId)
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 200
+        && data.lastMessagePreview is string
+        && data.lastMessagePreview.size() <= 300
+        && data.messageCount is number
+        && data.messageCount >= 0
+        && data.messageCount <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversationMessage(data) {
+      return data.messageId is string
+        && isValidId(data.messageId)
+        && data.conversationId is string
+        && isValidId(data.conversationId)
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.role in ['user', 'assistant']
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 20000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSavedSolution(data) {
+      return data.solutionId is string
+        && isValidId(data.solutionId)
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 200
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 20000
+        && isValidCategory(data.category)
+        && data.sourceType in ['chat', 'analysis', 'recommendation']
+        && data.createdAt is timestamp;
+    }
+
+    // Users collection (PII isolated strictly to owner; listing denied)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().keys().hasAll(['userId', 'name', 'email', 'themePreference', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'name', 'email', 'themePreference', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().userId == existing().userId
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'themePreference', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Problems collection
+    match /problems/{problemId} {
+      allow get: if isValidId(problemId) && isSignedIn() && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(problemId)
+        && isValidProblem(incoming())
+        && incoming().problemId == problemId
+        && incoming().keys().hasAll(['problemId', 'userId', 'title', 'description', 'category', 'priority', 'createdAt'])
+        && incoming().keys().hasOnly(['problemId', 'userId', 'title', 'description', 'category', 'priority', 'createdAt'])
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(problemId) && isSignedIn() && existing().userId == request.auth.uid;
+    }
+
+    // Analyses collection (linked to parent problem via getAfter for atomic batch support)
+    match /analyses/{analysisId} {
+      allow get: if isValidId(analysisId) && isSignedIn() && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(analysisId)
+        && isValidAnalysis(incoming())
+        && incoming().analysisId == analysisId
+        && incoming().keys().hasAll([
+          'analysisId', 'userId', 'problemId', 'problemTitle', 'category', 'priority',
+          'summary', 'rootCause', 'challenges', 'solutions', 'recommendedSolution',
+          'actionPlan', 'expectedOutcome', 'createdAt'
+        ])
+        && incoming().keys().hasOnly([
+          'analysisId', 'userId', 'problemId', 'problemTitle', 'category', 'priority',
+          'summary', 'rootCause', 'challenges', 'solutions', 'recommendedSolution',
+          'actionPlan', 'expectedOutcome', 'createdAt'
+        ])
+        && incoming().createdAt == request.time
+        && getAfter(/databases/$(database)/documents/problems/$(incoming().problemId)).data.userId == request.auth.uid;
+      allow update: if false;
+      allow delete: if isValidId(analysisId) && isSignedIn() && existing().userId == request.auth.uid;
+    }
+
+    // Conversations collection
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && isSignedIn() && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(conversationId)
+        && isValidConversation(incoming())
+        && incoming().conversationId == conversationId
+        && incoming().keys().hasAll(['conversationId', 'userId', 'title', 'lastMessagePreview', 'messageCount', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['conversationId', 'userId', 'title', 'lastMessagePreview', 'messageCount', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(conversationId)
+        && isSignedIn()
+        && existing().userId == request.auth.uid
+        && isValidConversation(incoming())
+        && incoming().conversationId == existing().conversationId
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'lastMessagePreview', 'messageCount', 'updatedAt']);
+      allow delete: if isValidId(conversationId) && isSignedIn() && existing().userId == request.auth.uid;
+
+      // Subcollection: conversation messages (Master Gate checks parent conversation owner)
+      match /messages/{messageId} {
+        allow get: if isValidId(conversationId)
+          && isValidId(messageId)
+          && isSignedIn()
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.userId == request.auth.uid;
+        allow list: if isValidId(conversationId)
+          && isSignedIn()
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.userId == request.auth.uid;
+        allow create: if isValidId(conversationId)
+          && isValidId(messageId)
+          && isSignedIn()
+          && isValidConversationMessage(incoming())
+          && incoming().messageId == messageId
+          && incoming().conversationId == conversationId
+          && incoming().keys().hasAll(['messageId', 'conversationId', 'userId', 'role', 'content', 'createdAt'])
+          && incoming().keys().hasOnly(['messageId', 'conversationId', 'userId', 'role', 'content', 'createdAt'])
+          && incoming().createdAt == request.time
+          && getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.userId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(conversationId)
+          && isValidId(messageId)
+          && isSignedIn()
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.userId == request.auth.uid;
+      }
+    }
+
+    // Saved solutions collection
+    match /savedSolutions/{solutionId} {
+      allow get: if isValidId(solutionId) && isSignedIn() && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(solutionId)
+        && isValidSavedSolution(incoming())
+        && incoming().solutionId == solutionId
+        && incoming().keys().hasAll(['solutionId', 'userId', 'title', 'content', 'category', 'sourceType', 'createdAt'])
+        && incoming().keys().hasOnly(['solutionId', 'userId', 'title', 'content', 'category', 'sourceType', 'createdAt'])
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(solutionId) && isSignedIn() && existing().userId == request.auth.uid;
+    }
+  }
+}
