@@ -125,13 +125,15 @@ The Express + Vite server runs on `http://localhost:3000`.
 
 ### Production Build & Start
 ```bash
+npm run typecheck
 npm run build
 NODE_ENV=production npm start
 ```
+> If your hosting environment runs an older Node version without native TypeScript execution (`node server.ts`), use `NODE_ENV=production npm run start:compiled` to run the compiled `dist-server/server.js` bundle produced by `npm run build`.
 
 ### Deploying Frontend & Backend
-- **Single-service Node.js Host (Cloud Run / Render / Railway)**: Deploy the repository with `npm run build` and `NODE_ENV=production npm start`, setting `GEMINI_API_KEY` and `APP_URL` as server environment variables.
-- **Vercel Frontend + Separate Node Backend**: Deploy `dist/` to Vercel and host `server.ts` on a Node.js service (configuring `/api/*` rewrites in `vercel.json` to point to your Express backend URL).
+- **Single-service Node.js Host (Cloud Run / Render / Railway)**: Deploy the repository with `npm run build` and `NODE_ENV=production npm start` (or `npm run start:compiled`), setting `GEMINI_API_KEY` and `APP_URL` as server environment variables.
+- **Vercel Frontend + Separate Node Backend**: Deploy `dist/` to Vercel with `VITE_API_BASE_URL` pointing to your Express backend URL, and set `ALLOWED_ORIGINS` on the backend to your Vercel domain.
 
 ---
 

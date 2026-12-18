@@ -1,45 +1,82 @@
+import type { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
 import { Bookmark, Check, Copy, Search, Trash2 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { MarkdownRenderer } from '../components/MarkdownRenderer';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { formatUserFriendlyError } from '../services/firebase';
 import {
   deleteSavedSolution,
   formatTimestamp,
-  listSavedSolutions,
+  listSavedSolutionsPage,
 } from '../services/firestoreService';
 import type { SavedSolutionRecord } from '../types/novexa';
 
-export function SavedSolutionsPage() {
+interface SavedSolutionsPageProps {
+  refreshKey?: number;
+  onDataChanged?: () => void;
+}
+
+const SAVED_PAGE_SIZE = 25;
+
+export function SavedSolutionsPage({
+  refreshKey = 0,
+  onDataChanged,
+}: SavedSolutionsPageProps) {
   const { user } = useAuth();
   const { showToast } = useToast();
 
   const [loading, setLoading] = useState(true);
   const [solutions, setSolutions] = useState<SavedSolutionRecord[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const cursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [sourceFilter, setSourceFilter] = useState<'all' | 'chat' | 'analysis' | 'recommendation'>(
     'all',
   );
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
   const [deleteTarget, setDeleteTarget] = useState<SavedSolutionRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
-    if (!user) return;
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user) {
+      setSolutions([]);
+      setHasMore(false);
+      cursorRef.current = null;
+      setLoading(false);
+      return;
+    }
+
+    const uid = user.uid;
     let cancelled = false;
 
     async function loadSaved() {
       setLoading(true);
+      cursorRef.current = null;
       try {
-        const list = await listSavedSolutions(user!.uid, 60);
-        if (!cancelled) setSolutions(list);
+        const page = await listSavedSolutionsPage(uid, { pageSize: SAVED_PAGE_SIZE });
+        if (!cancelled) {
+          setSolutions(page.items);
+          cursorRef.current = page.lastCursor;
+          setHasMore(page.hasMore);
+        }
       } catch (err) {
         if (!cancelled) {
-          showToast(
-            err instanceof Error ? err.message : 'Failed to load saved solutions.',
-            'error',
-          );
+          showToast(formatUserFriendlyError(err, 'Failed to load saved solutions.'), 'error');
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -50,41 +87,76 @@ export function SavedSolutionsPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, showToast]);
+  }, [user, refreshKey, showToast]);
+
+  const handleLoadMore = async () => {
+    if (!user || loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await listSavedSolutionsPage(user.uid, {
+        pageSize: SAVED_PAGE_SIZE,
+        cursor: cursorRef.current,
+      });
+      setSolutions((prev) => {
+        const seen = new Set(prev.map((s) => s.solutionId));
+        return [...prev, ...page.items.filter((item) => !seen.has(item.solutionId))];
+      });
+      cursorRef.current = page.lastCursor;
+      setHasMore(page.hasMore);
+    } catch (err) {
+      showToast(formatUserFriendlyError(err, 'Failed to load more saved solutions.'), 'error');
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const searchableSolutions = useMemo(
+    () =>
+      solutions.map((item) => ({
+        item,
+        searchText: `${item.title}\n${item.category}\n${item.content}`.toLowerCase(),
+      })),
+    [solutions],
+  );
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return solutions.filter((item) => {
-      if (sourceFilter !== 'all' && item.sourceType !== sourceFilter) return false;
-      if (!q) return true;
-      return (
-        item.title.toLowerCase().includes(q) ||
-        item.content.toLowerCase().includes(q) ||
-        item.category.toLowerCase().includes(q)
-      );
-    });
-  }, [solutions, search, sourceFilter]);
+    const q = deferredSearch.trim().toLowerCase();
+    return searchableSolutions
+      .filter(({ item, searchText }) => {
+        if (sourceFilter !== 'all' && item.sourceType !== sourceFilter) return false;
+        if (!q) return true;
+        return searchText.includes(q);
+      })
+      .map(({ item }) => item);
+  }, [searchableSolutions, deferredSearch, sourceFilter]);
 
   const handleCopy = async (sol: SavedSolutionRecord) => {
     try {
       await navigator.clipboard.writeText(sol.content);
       setCopiedId(sol.solutionId);
       showToast('Saved solution copied to clipboard.', 'success');
-      window.setTimeout(() => setCopiedId(null), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedId(null);
+        copyTimerRef.current = null;
+      }, 2000);
     } catch {
       showToast('Unable to copy content.', 'error');
     }
   };
 
   const confirmRemove = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || deleting) return;
     setDeleting(true);
     try {
       await deleteSavedSolution(deleteTarget.solutionId);
       setSolutions((prev) => prev.filter((s) => s.solutionId !== deleteTarget.solutionId));
+      onDataChanged?.();
       showToast('Bookmark removed.', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to remove bookmark.', 'error');
+      showToast(formatUserFriendlyError(err, 'Failed to remove bookmark.'), 'error');
     } finally {
       setDeleting(false);
       setDeleteTarget(null);
@@ -135,10 +207,17 @@ export function SavedSolutionsPage() {
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search saved solutions..."
+            placeholder={
+              hasMore ? 'Search loaded saved solutions...' : 'Search saved solutions...'
+            }
             className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] pl-10 pr-4 py-2 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none"
           />
         </div>
+        {deferredSearch.trim().length > 0 && hasMore && (
+          <p className="mt-2.5 text-xs text-slate-500 dark:text-slate-400">
+            Search applies to currently loaded bookmarks. Load more below to include older entries.
+          </p>
+        )}
       </section>
 
       {loading ? (
@@ -201,8 +280,9 @@ export function SavedSolutionsPage() {
 
                   <button
                     type="button"
+                    disabled={deleting}
                     onClick={() => setDeleteTarget(sol)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 transition-colors cursor-pointer whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     Remove
@@ -215,6 +295,19 @@ export function SavedSolutionsPage() {
               </div>
             </article>
           ))}
+
+          {hasMore && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={() => void handleLoadMore()}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1126] px-5 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-60 cursor-pointer"
+              >
+                {loadingMore ? 'Loading more...' : 'Load More Saved Solutions'}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -226,7 +319,9 @@ export function SavedSolutionsPage() {
         danger
         loading={deleting}
         onConfirm={() => void confirmRemove()}
-        onCancel={() => setDeleteTarget(null)}
+        onCancel={() => {
+          if (!deleting) setDeleteTarget(null);
+        }}
       />
     </div>
   );

@@ -44,6 +44,7 @@ export function AuthPage({ initialMode, onBack, onSuccess }: AuthPageProps) {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setErrorMessage(null);
 
     const validationError = validateForm();
@@ -72,6 +73,7 @@ export function AuthPage({ initialMode, onBack, onSuccess }: AuthPageProps) {
   };
 
   const handleGoogleLogin = async () => {
+    if (submitting) return;
     setErrorMessage(null);
     setSubmitting(true);
     try {
@@ -122,11 +124,12 @@ export function AuthPage({ initialMode, onBack, onSuccess }: AuthPageProps) {
           <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-900/90 p-1 mb-6 border border-slate-800">
             <button
               type="button"
+              disabled={submitting}
               onClick={() => {
                 setMode('login');
                 setErrorMessage(null);
               }}
-              className={`rounded-lg py-2 text-xs font-semibold transition-colors cursor-pointer ${
+              className={`rounded-lg py-2 text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer ${
                 mode === 'login'
                   ? 'bg-indigo-600 text-white'
                   : 'text-slate-400 hover:text-slate-200'
@@ -136,11 +139,12 @@ export function AuthPage({ initialMode, onBack, onSuccess }: AuthPageProps) {
             </button>
             <button
               type="button"
+              disabled={submitting}
               onClick={() => {
                 setMode('register');
                 setErrorMessage(null);
               }}
-              className={`rounded-lg py-2 text-xs font-semibold transition-colors cursor-pointer ${
+              className={`rounded-lg py-2 text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer ${
                 mode === 'register'
                   ? 'bg-indigo-600 text-white'
                   : 'text-slate-400 hover:text-slate-200'

@@ -3,7 +3,9 @@ import {
   Check,
   Copy,
   MessageSquarePlus,
+  RefreshCw,
   Send,
+  Square,
   Trash2,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
@@ -12,6 +14,7 @@ import { MarkdownRenderer } from '../components/MarkdownRenderer';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { streamChatReply } from '../services/apiService';
+import { formatUserFriendlyError } from '../services/firebase';
 import {
   appendChatTurnToFirestore,
   createSavedSolution,
@@ -26,6 +29,7 @@ interface AiAssistantPageProps {
   initialPrompt?: string;
   initialConversationId?: string | null;
   onClearInitialPrompt?: () => void;
+  onDataChanged?: () => void;
 }
 
 const STARTER_PROMPTS = [
@@ -39,6 +43,7 @@ export function AiAssistantPage({
   initialPrompt,
   initialConversationId,
   onClearInitialPrompt,
+  onDataChanged,
 }: AiAssistantPageProps) {
   const { user } = useAuth();
   const { showToast } = useToast();
@@ -47,12 +52,19 @@ export function AiAssistantPage({
   const [loadingConvs, setLoadingConvs] = useState(true);
   const [activeConvId, setActiveConvId] = useState<string | null>(initialConversationId ?? null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [hasOlderMessages, setHasOlderMessages] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
 
   const [input, setInput] = useState(initialPrompt ?? '');
   const [sending, setSending] = useState(false);
   const [streamingReply, setStreamingReply] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [unsavedTurn, setUnsavedTurn] = useState<{
+    conversationId?: string;
+    userText: string;
+    assistantText: string;
+  } | null>(null);
+  const [retryingSave, setRetryingSave] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const [convToDelete, setConvToDelete] = useState<ConversationRecord | null>(null);
@@ -60,6 +72,30 @@ export function AiAssistantPage({
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const requestSessionRef = useRef(0);
+
+  const cancelActiveStream = () => {
+    requestSessionRef.current += 1;
+    if (streamAbortRef.current) {
+      streamAbortRef.current.abort();
+      streamAbortRef.current = null;
+    }
+    setSending(false);
+    setStreamingReply('');
+  };
+
+  useEffect(() => {
+    return () => {
+      if (streamAbortRef.current) {
+        streamAbortRef.current.abort();
+      }
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (initialPrompt) {
@@ -69,7 +105,8 @@ export function AiAssistantPage({
   }, [initialPrompt, onClearInitialPrompt]);
 
   useEffect(() => {
-    if (initialConversationId) {
+    if (initialConversationId !== undefined) {
+      cancelActiveStream();
       setActiveConvId(initialConversationId);
     }
   }, [initialConversationId]);
@@ -81,16 +118,13 @@ export function AiAssistantPage({
     async function loadConvs() {
       setLoadingConvs(true);
       try {
-        const list = await listUserConversations(user!.uid, 40);
+        const list = await listUserConversations(user!.uid, 50);
         if (!cancelled) {
           setConversations(list);
         }
       } catch (err) {
         if (!cancelled) {
-          showToast(
-            err instanceof Error ? err.message : 'Failed to load chat history.',
-            'error',
-          );
+          showToast(formatUserFriendlyError(err, 'Failed to load chat history.'), 'error');
         }
       } finally {
         if (!cancelled) setLoadingConvs(false);
@@ -106,6 +140,7 @@ export function AiAssistantPage({
   useEffect(() => {
     if (!activeConvId) {
       setMessages([]);
+      setHasOlderMessages(false);
       return;
     }
     let cancelled = false;
@@ -113,14 +148,16 @@ export function AiAssistantPage({
     async function loadMsgs() {
       setLoadingMessages(true);
       setErrorMsg(null);
+      setUnsavedTurn(null);
       try {
-        const list = await listConversationMessages(activeConvId!, 100);
+        const result = await listConversationMessages(activeConvId!, 150);
         if (!cancelled) {
-          setMessages(list);
+          setMessages(result.messages);
+          setHasOlderMessages(result.hasOlder);
         }
       } catch (err) {
         if (!cancelled) {
-          setErrorMsg(err instanceof Error ? err.message : 'Could not load conversation messages.');
+          setErrorMsg(formatUserFriendlyError(err, 'Could not load conversation messages.'));
         }
       } finally {
         if (!cancelled) setLoadingMessages(false);
@@ -138,74 +175,179 @@ export function AiAssistantPage({
   }, [messages, streamingReply]);
 
   const startNewConversation = () => {
+    cancelActiveStream();
     setActiveConvId(null);
     setMessages([]);
-    setStreamingReply('');
+    setHasOlderMessages(false);
+    setUnsavedTurn(null);
     setErrorMsg(null);
+  };
+
+  const selectConversation = (convId: string) => {
+    if (convId === activeConvId) return;
+    cancelActiveStream();
+    setUnsavedTurn(null);
+    setActiveConvId(convId);
   };
 
   const sendMessageText = async (rawText: string) => {
     const trimmed = rawText.trim();
     if (!trimmed || !user || sending) return;
 
+    const sessionToken = ++requestSessionRef.current;
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+
+    const targetConvId = activeConvId;
+    const activeConv = conversations.find((c) => c.conversationId === targetConvId);
+    const knownCount = activeConv?.messageCount ?? messages.length;
+
     setErrorMsg(null);
+    setUnsavedTurn(null);
     setSending(true);
     setInput('');
     setStreamingReply('');
 
     const optimisticUserMsg: ChatMessage = {
       messageId: `temp_u_${Date.now()}`,
-      conversationId: activeConvId ?? 'pending',
+      conversationId: targetConvId ?? 'pending',
       userId: user.uid,
       role: 'user',
       content: trimmed,
       createdAt: Date.now(),
     };
 
-    const historySnapshot = messages.map((m) => ({
+    const historySnapshot = messages.slice(-16).map((m) => ({
       role: m.role,
       content: m.content,
     }));
 
     setMessages((prev) => [...prev, optimisticUserMsg]);
 
+    let fullReply = '';
     try {
-      const fullReply = await streamChatReply({
+      fullReply = await streamChatReply({
         message: trimmed,
         history: historySnapshot,
+        signal: controller.signal,
         onDelta: (chunk) => {
-          setStreamingReply((prev) => prev + chunk);
+          if (requestSessionRef.current === sessionToken) {
+            setStreamingReply((prev) => prev + chunk);
+          }
         },
       });
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        if (requestSessionRef.current === sessionToken) {
+          setMessages((prev) => prev.filter((m) => m.messageId !== optimisticUserMsg.messageId));
+          setSending(false);
+          setStreamingReply('');
+        }
+        return;
+      }
+      if (requestSessionRef.current === sessionToken) {
+        setStreamingReply('');
+        setMessages((prev) => prev.filter((m) => m.messageId !== optimisticUserMsg.messageId));
+        setInput(trimmed);
+        const message = formatUserFriendlyError(err, 'Failed to get AI response.');
+        setErrorMsg(message);
+        showToast(message, 'error');
+        setSending(false);
+      }
+      return;
+    } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
+    }
 
+    if (requestSessionRef.current !== sessionToken) {
+      return;
+    }
+
+    const optimisticAssistantMsg: ChatMessage = {
+      messageId: `temp_a_${Date.now()}`,
+      conversationId: targetConvId ?? 'pending',
+      userId: user.uid,
+      role: 'assistant',
+      content: fullReply,
+      createdAt: Date.now() + 1,
+    };
+
+    setStreamingReply('');
+    setSending(false);
+    setMessages((prev) => [...prev, optimisticAssistantMsg]);
+
+    try {
       const saved = await appendChatTurnToFirestore({
         uid: user.uid,
-        conversationId: activeConvId ?? undefined,
-        existingMessageCount: messages.length,
+        conversationId: targetConvId ?? undefined,
+        existingMessageCount: knownCount,
         titleIfNew: trimmed.slice(0, 80),
         userText: trimmed,
         assistantText: fullReply,
       });
 
-      setStreamingReply('');
+      if (requestSessionRef.current !== sessionToken) return;
+
       setActiveConvId(saved.conversationId);
       setMessages((prev) => [
-        ...prev.filter((m) => m.messageId !== optimisticUserMsg.messageId),
+        ...prev.filter(
+          (m) =>
+            m.messageId !== optimisticUserMsg.messageId &&
+            m.messageId !== optimisticAssistantMsg.messageId,
+        ),
         saved.userMessage,
         saved.assistantMessage,
       ]);
 
-      const refreshed = await listUserConversations(user.uid, 40);
+      const refreshed = await listUserConversations(user.uid, 50);
+      if (requestSessionRef.current === sessionToken) {
+        setConversations(refreshed);
+        onDataChanged?.();
+      }
+    } catch (saveErr) {
+      if (requestSessionRef.current !== sessionToken) return;
+      setUnsavedTurn({
+        conversationId: targetConvId ?? undefined,
+        userText: trimmed,
+        assistantText: fullReply,
+      });
+      const msg = formatUserFriendlyError(
+        saveErr,
+        'AI response generated, but saving to cloud history failed. You can retry saving or copy the response.',
+      );
+      setErrorMsg(msg);
+      showToast(msg, 'error');
+    }
+  };
+
+  const handleRetrySaveTurn = async () => {
+    if (!unsavedTurn || !user || retryingSave) return;
+    setRetryingSave(true);
+    setErrorMsg(null);
+    try {
+      const activeConv = conversations.find((c) => c.conversationId === unsavedTurn.conversationId);
+      const saved = await appendChatTurnToFirestore({
+        uid: user.uid,
+        conversationId: unsavedTurn.conversationId,
+        existingMessageCount: activeConv?.messageCount ?? Math.max(0, messages.length - 2),
+        titleIfNew: unsavedTurn.userText.slice(0, 80),
+        userText: unsavedTurn.userText,
+        assistantText: unsavedTurn.assistantText,
+      });
+      setActiveConvId(saved.conversationId);
+      setUnsavedTurn(null);
+      const refreshed = await listUserConversations(user.uid, 50);
       setConversations(refreshed);
+      onDataChanged?.();
+      showToast('Conversation saved to cloud history.', 'success');
     } catch (err) {
-      setStreamingReply('');
-      setMessages((prev) => prev.filter((m) => m.messageId !== optimisticUserMsg.messageId));
-      setInput(trimmed);
-      const message = err instanceof Error ? err.message : 'Failed to get AI response.';
-      setErrorMsg(message);
-      showToast(message, 'error');
+      const msg = formatUserFriendlyError(err, 'Still unable to save conversation.');
+      setErrorMsg(msg);
+      showToast(msg, 'error');
     } finally {
-      setSending(false);
+      setRetryingSave(false);
     }
   };
 
@@ -226,7 +368,13 @@ export function AiAssistantPage({
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
       showToast('Response copied to clipboard.', 'success');
-      window.setTimeout(() => setCopiedId(null), 2000);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedId(null);
+        copiedTimerRef.current = null;
+      }, 2000);
     } catch {
       showToast('Unable to copy to clipboard.', 'error');
     }
@@ -244,14 +392,18 @@ export function AiAssistantPage({
         category: 'General Problems',
         sourceType: 'chat',
       });
+      onDataChanged?.();
       showToast('Solution saved to your bookmarks.', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to save bookmark.', 'error');
+      showToast(formatUserFriendlyError(err, 'Failed to save bookmark.'), 'error');
     }
   };
 
   const confirmDeleteConversation = async () => {
-    if (!convToDelete) return;
+    if (!convToDelete || deletingConv) return;
+    if (convToDelete.conversationId === activeConvId && sending) {
+      cancelActiveStream();
+    }
     setDeletingConv(true);
     try {
       await deleteConversationRecord(convToDelete.conversationId);
@@ -261,9 +413,10 @@ export function AiAssistantPage({
       if (activeConvId === convToDelete.conversationId) {
         startNewConversation();
       }
+      onDataChanged?.();
       showToast('Conversation deleted.', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to delete conversation.', 'error');
+      showToast(formatUserFriendlyError(err, 'Failed to delete conversation.'), 'error');
     } finally {
       setDeletingConv(false);
       setConvToDelete(null);
@@ -271,14 +424,17 @@ export function AiAssistantPage({
   };
 
   const handleClearActive = async () => {
+    if (deletingConv) return;
+    cancelActiveStream();
     if (activeConvId) {
       setDeletingConv(true);
       try {
         await deleteConversationRecord(activeConvId);
         setConversations((prev) => prev.filter((c) => c.conversationId !== activeConvId));
+        onDataChanged?.();
         showToast('Conversation cleared.', 'success');
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Failed to clear conversation.', 'error');
+        showToast(formatUserFriendlyError(err, 'Failed to clear conversation.'), 'error');
       } finally {
         setDeletingConv(false);
       }
@@ -286,6 +442,8 @@ export function AiAssistantPage({
     startNewConversation();
     setConfirmClearOpen(false);
   };
+
+  const activeConv = conversations.find((c) => c.conversationId === activeConvId);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 h-[calc(100vh-8.5rem)] min-h-[580px]">
@@ -331,20 +489,21 @@ export function AiAssistantPage({
                 >
                   <button
                     type="button"
-                    onClick={() => setActiveConvId(conv.conversationId)}
+                    onClick={() => selectConversation(conv.conversationId)}
                     className="min-w-0 flex-1 text-left cursor-pointer"
                   >
                     <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
                       {conv.title}
                     </p>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
-                      {formatTimestamp(conv.updatedAt)}
+                      {conv.messageCount} msgs · {formatTimestamp(conv.updatedAt)}
                     </p>
                   </button>
                   <button
                     type="button"
+                    disabled={deletingConv}
                     onClick={() => setConvToDelete(conv)}
-                    className="opacity-70 hover:opacity-100 text-slate-400 hover:text-rose-500 p-1 rounded cursor-pointer"
+                    className="opacity-70 hover:opacity-100 text-slate-400 hover:text-rose-500 p-1 rounded cursor-pointer disabled:opacity-40"
                     aria-label={`Delete conversation ${conv.title}`}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -361,10 +520,7 @@ export function AiAssistantPage({
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
           <div className="min-w-0">
             <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white truncate">
-              {activeConvId
-                ? conversations.find((c) => c.conversationId === activeConvId)?.title ||
-                  'AI Problem-Solving Session'
-                : 'New AI Problem-Solving Session'}
+              {activeConv?.title || 'New AI Problem-Solving Session'}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Powered by Google Gemini · Structured step-by-step reasoning
@@ -372,11 +528,22 @@ export function AiAssistantPage({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {sending && (
+              <button
+                type="button"
+                onClick={cancelActiveStream}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Square className="h-3 w-3" />
+                Stop
+              </button>
+            )}
             {(messages.length > 0 || activeConvId) && (
               <button
                 type="button"
+                disabled={deletingConv}
                 onClick={() => setConfirmClearOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 Clear Chat
@@ -407,8 +574,9 @@ export function AiAssistantPage({
                   <button
                     key={prompt}
                     type="button"
+                    disabled={sending}
                     onClick={() => void sendMessageText(prompt)}
-                    className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-3.5 text-xs text-slate-700 dark:text-slate-300 hover:border-indigo-500/50 transition-colors cursor-pointer leading-relaxed"
+                    className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-3.5 text-xs text-slate-700 dark:text-slate-300 hover:border-indigo-500/50 transition-colors cursor-pointer leading-relaxed disabled:opacity-60"
                   >
                     {prompt}
                   </button>
@@ -417,6 +585,13 @@ export function AiAssistantPage({
             </div>
           ) : (
             <>
+              {hasOlderMessages && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 px-4 py-2 text-xs text-slate-500 dark:text-slate-400 text-center">
+                  Showing the most recent {messages.length} messages
+                  {activeConv ? ` of ${activeConv.messageCount} total` : ''}.
+                </div>
+              )}
+
               {messages.map((msg) => (
                 <div
                   key={msg.messageId}
@@ -482,9 +657,20 @@ export function AiAssistantPage({
           {errorMsg && (
             <div
               role="alert"
-              className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-700 dark:text-rose-200"
+              className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-700 dark:text-rose-200 flex flex-wrap items-center justify-between gap-3"
             >
-              {errorMsg}
+              <span>{errorMsg}</span>
+              {unsavedTurn && (
+                <button
+                  type="button"
+                  disabled={retryingSave}
+                  onClick={() => void handleRetrySaveTurn()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {retryingSave ? 'Saving...' : 'Retry Save'}
+                </button>
+              )}
             </div>
           )}
 
@@ -503,8 +689,9 @@ export function AiAssistantPage({
               onKeyDown={handleKeyDown}
               rows={2}
               maxLength={6000}
+              disabled={sending}
               placeholder="Describe your challenge, question, or goal... (Enter to send, Shift+Enter for new line)"
-              className="flex-1 resize-none rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#060918] px-4 py-2.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none"
+              className="flex-1 resize-none rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#060918] px-4 py-2.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
             />
             <button
               type="submit"

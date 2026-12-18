@@ -12,10 +12,11 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
-import { auth, googleProvider } from '../services/firebase';
+import { auth, formatUserFriendlyError, googleProvider } from '../services/firebase';
 import { ensureUserProfile, updateUserProfileRecord } from '../services/firestoreService';
 import type { ThemePreference, UserProfile } from '../types/novexa';
 
@@ -48,7 +49,6 @@ export function mapAuthError(err: unknown): string {
     typeof err === 'object' && err !== null && 'code' in err
       ? String((err as { code: string }).code)
       : '';
-  const msg = err instanceof Error ? err.message : 'Authentication error.';
 
   switch (code) {
     case 'auth/invalid-credential':
@@ -62,13 +62,20 @@ export function mapAuthError(err: unknown): string {
     case 'auth/invalid-email':
       return 'Please enter a valid email address.';
     case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
       return 'Sign-in window was closed before completing.';
+    case 'auth/popup-blocked':
+      return 'Sign-in popup was blocked by your browser. Please allow popups for this site and try again.';
+    case 'auth/network-request-failed':
+      return 'Network error while signing in. Please check your internet connection and try again.';
+    case 'auth/user-disabled':
+      return 'This account has been disabled. Contact support for assistance.';
     case 'auth/operation-not-allowed':
-      return 'Email/Password sign-in is not enabled in the Firebase console yet. You can enable it under Authentication > Sign-in method, or use Google Sign-In.';
+      return 'Email/Password sign-in is not enabled in Firebase Authentication yet. Enable it under Authentication > Sign-in method, or use Google Sign-In.';
     case 'auth/too-many-requests':
       return 'Too many failed attempts. Please wait a moment and try again.';
     default:
-      return msg;
+      return formatUserFriendlyError(err, 'Unable to complete authentication. Please try again.');
   }
 }
 
@@ -78,32 +85,43 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [theme, setTheme] = useState<ThemePreference>('dark');
 
+  const pendingSignupNameRef = useRef<string | null>(null);
+  const authSeqRef = useRef(0);
+
   useEffect(() => {
     applyThemeToDocument(theme);
   }, [theme]);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+      const seq = ++authSeqRef.current;
       setUser(firebaseUser);
+
       if (firebaseUser) {
         try {
+          const preferredName =
+            pendingSignupNameRef.current ||
+            firebaseUser.displayName ||
+            firebaseUser.email?.split('@')[0] ||
+            'NOVEXA User';
           const userProf = await ensureUserProfile({
             uid: firebaseUser.uid,
-            name:
-              firebaseUser.displayName ||
-              firebaseUser.email?.split('@')[0] ||
-              'NOVEXA User',
+            name: preferredName,
             email: firebaseUser.email || 'user@novexa.app',
           });
+          if (authSeqRef.current !== seq) return;
           setProfile(userProf);
           setTheme(userProf.themePreference || 'dark');
         } catch (err) {
-          console.error('Failed to load user profile:', err);
+          console.error('Failed to load user profile:', formatUserFriendlyError(err, 'Profile load error'));
         }
       } else {
         setProfile(null);
       }
-      setAuthReady(true);
+
+      if (authSeqRef.current === seq) {
+        setAuthReady(true);
+      }
     });
 
     return unsubscribe;
@@ -118,19 +136,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const registerWithEmail = useCallback(async (name: string, email: string, password: string) => {
-    const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-    if (name.trim()) {
-      await updateProfile(cred.user, { displayName: name.trim() });
+    const trimmedName = name.trim();
+    pendingSignupNameRef.current = trimmedName || null;
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+      if (trimmedName) {
+        await updateProfile(cred.user, { displayName: trimmedName });
+      }
+      const createdProfile = await ensureUserProfile({
+        uid: cred.user.uid,
+        name: trimmedName || email.trim().split('@')[0] || 'NOVEXA User',
+        email: email.trim(),
+      });
+      setProfile(createdProfile);
+    } finally {
+      pendingSignupNameRef.current = null;
     }
-    const createdProfile = await ensureUserProfile({
-      uid: cred.user.uid,
-      name: name.trim(),
-      email: email.trim(),
-    });
-    setProfile(createdProfile);
   }, []);
 
   const logout = useCallback(async () => {
+    pendingSignupNameRef.current = null;
     await signOut(auth);
   }, []);
 
@@ -141,24 +166,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const updateUserSettings = useCallback(
     async (updates: { name?: string; themePreference?: ThemePreference }) => {
       if (!user) return;
-      if (updates.themePreference) {
-        setTheme(updates.themePreference);
+      const previousTheme = theme;
+      const nextTheme = updates.themePreference;
+
+      if (nextTheme) {
+        setTheme(nextTheme);
       }
-      if (updates.name && updates.name.trim()) {
-        await updateProfile(user, { displayName: updates.name.trim() });
+
+      try {
+        if (updates.name && updates.name.trim()) {
+          await updateProfile(user, { displayName: updates.name.trim() });
+        }
+        await updateUserProfileRecord(user.uid, updates);
+        setProfile((prev) =>
+          prev
+            ? {
+                ...prev,
+                name: updates.name ? updates.name.trim() : prev.name,
+                themePreference: updates.themePreference ?? prev.themePreference,
+              }
+            : prev,
+        );
+      } catch (err) {
+        if (nextTheme) {
+          setTheme(previousTheme);
+        }
+        throw err;
       }
-      await updateUserProfileRecord(user.uid, updates);
-      setProfile((prev) =>
-        prev
-          ? {
-              ...prev,
-              name: updates.name ? updates.name.trim() : prev.name,
-              themePreference: updates.themePreference ?? prev.themePreference,
-            }
-          : prev,
-      );
     },
-    [user],
+    [user, theme],
   );
 
   return (

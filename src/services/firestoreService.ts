@@ -2,6 +2,8 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
+  getCountFromServer,
   getDoc,
   getDocs,
   limit,
@@ -9,9 +11,14 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
+  Timestamp,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type QueryConstraint,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import type {
   AnalysisRecord,
@@ -26,6 +33,21 @@ import type {
 } from '../types/novexa';
 import { OperationType, db, handleFirestoreError } from './firebase';
 
+export interface PaginatedResult<T> {
+  items: T[];
+  lastCursor: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}
+
+export interface DashboardStats {
+  totalProblems: number;
+  totalAnalyses: number;
+  totalConversations: number;
+  totalSavedSolutions: number;
+}
+
+const inFlightProfiles = new Map<string, Promise<UserProfile>>();
+
 function makeId(prefix: string): string {
   const raw =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -38,9 +60,21 @@ function clampString(value: string, maxLen: number): string {
   return value.trim().slice(0, maxLen);
 }
 
+function clampPageSize(value: number | undefined, fallback = 25, max = 100): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(Math.max(1, Math.floor(value)), max);
+}
+
+function isMissingIndexError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return msg.includes('failed-precondition') || msg.includes('requires an index');
+}
+
 export function timestampToMillis(ts: unknown): number {
   if (!ts) return 0;
-  if (typeof ts === 'number') return ts;
+  if (ts instanceof Date) return ts.getTime();
+  if (typeof ts === 'number') return Number.isFinite(ts) ? ts : 0;
   if (typeof ts === 'string') {
     const parsed = Date.parse(ts);
     return Number.isNaN(parsed) ? 0 : parsed;
@@ -49,14 +83,16 @@ export function timestampToMillis(ts: unknown): number {
     return (ts as { toMillis: () => number }).toMillis();
   }
   if (typeof ts === 'object' && ts !== null && 'seconds' in ts) {
-    return Number((ts as { seconds: number }).seconds) * 1000;
+    const sec = Number((ts as { seconds: unknown }).seconds);
+    const ns = Number((ts as { nanoseconds?: unknown }).nanoseconds ?? 0);
+    return Number.isFinite(sec) ? sec * 1000 + Math.floor(ns / 1_000_000) : 0;
   }
   return 0;
 }
 
 export function formatTimestamp(ts: unknown): string {
   const ms = timestampToMillis(ts);
-  if (!ms) return 'Just now';
+  if (!ms) return 'Pending sync';
   return new Intl.DateTimeFormat('en-US', {
     month: 'short',
     day: 'numeric',
@@ -71,31 +107,49 @@ export async function ensureUserProfile(params: {
   name: string;
   email: string;
 }): Promise<UserProfile> {
-  const path = `users/${params.uid}`;
-  try {
-    const ref = doc(db, 'users', params.uid);
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      return snap.data() as UserProfile;
+  const existingPromise = inFlightProfiles.get(params.uid);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const run = (async (): Promise<UserProfile> => {
+    const path = `users/${params.uid}`;
+    try {
+      const ref = doc(db, 'users', params.uid);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        return snap.data() as UserProfile;
+      }
+
+      const profilePayload = {
+        userId: params.uid,
+        name: clampString(params.name || 'NOVEXA User', 120) || 'NOVEXA User',
+        email: clampString(params.email || 'user@novexa.app', 200),
+        themePreference: 'dark' as ThemePreference,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+
+      await setDoc(ref, profilePayload);
+      const committed = await getDoc(ref);
+      if (committed.exists()) {
+        return committed.data() as UserProfile;
+      }
+      return {
+        ...profilePayload,
+        createdAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
     }
+  })();
 
-    const profilePayload = {
-      userId: params.uid,
-      name: clampString(params.name || 'NOVEXA User', 120) || 'NOVEXA User',
-      email: clampString(params.email || 'user@novexa.app', 200),
-      themePreference: 'dark' as ThemePreference,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-
-    await setDoc(ref, profilePayload);
-    return {
-      ...profilePayload,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+  inFlightProfiles.set(params.uid, run);
+  try {
+    return await run;
+  } finally {
+    inFlightProfiles.delete(params.uid);
   }
 }
 
@@ -121,6 +175,26 @@ export async function updateUserProfileRecord(
     await updateDoc(ref, payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function getDashboardStats(uid: string): Promise<DashboardStats> {
+  try {
+    const [probAgg, analAgg, convAgg, solAgg] = await Promise.all([
+      getCountFromServer(query(collection(db, 'problems'), where('userId', '==', uid))),
+      getCountFromServer(query(collection(db, 'analyses'), where('userId', '==', uid))),
+      getCountFromServer(query(collection(db, 'conversations'), where('userId', '==', uid))),
+      getCountFromServer(query(collection(db, 'savedSolutions'), where('userId', '==', uid))),
+    ]);
+
+    return {
+      totalProblems: probAgg.data().count,
+      totalAnalyses: analAgg.data().count,
+      totalConversations: convAgg.data().count,
+      totalSavedSolutions: solAgg.data().count,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'dashboard-aggregates');
   }
 }
 
@@ -222,40 +296,118 @@ export async function saveProblemAndAnalysis(params: {
     batch.set(analysisRef, analysisDoc);
     await batch.commit();
 
-    const nowMs = Date.now();
+    const [savedProblemSnap, savedAnalysisSnap] = await Promise.all([
+      getDoc(problemRef),
+      getDoc(analysisRef),
+    ]);
+
     return {
-      problem: { ...problemDoc, createdAt: nowMs },
-      analysis: { ...analysisDoc, createdAt: nowMs },
+      problem: savedProblemSnap.exists()
+        ? (savedProblemSnap.data() as ProblemRecord)
+        : ({ ...problemDoc, createdAt: Timestamp.now() } as ProblemRecord),
+      analysis: savedAnalysisSnap.exists()
+        ? (savedAnalysisSnap.data() as AnalysisRecord)
+        : ({ ...analysisDoc, createdAt: Timestamp.now() } as AnalysisRecord),
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
-export async function listUserProblems(uid: string, maxItems = 50): Promise<ProblemRecord[]> {
-  const path = 'problems';
+async function runOrderedPaginatedQuery<T>(params: {
+  collectionName: string;
+  uid: string;
+  orderField: 'createdAt' | 'updatedAt';
+  direction?: 'asc' | 'desc';
+  pageSize?: number;
+  cursor?: QueryDocumentSnapshot<DocumentData> | null;
+}): Promise<PaginatedResult<T>> {
+  const safeLimit = clampPageSize(params.pageSize, 25, 100);
+  const dir = params.direction ?? 'desc';
+
   try {
-    const q = query(collection(db, path), where('userId', '==', uid), limit(maxItems));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => d.data() as ProblemRecord)
-      .sort((a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt));
+    const constraints: QueryConstraint[] = [
+      where('userId', '==', params.uid),
+      orderBy(params.orderField, dir),
+      orderBy(documentId(), dir),
+    ];
+    if (params.cursor) {
+      constraints.push(startAfter(params.cursor));
+    }
+    constraints.push(limit(safeLimit + 1));
+
+    const snap = await getDocs(query(collection(db, params.collectionName), ...constraints));
+    const hasMore = snap.docs.length > safeLimit;
+    const pageDocs = hasMore ? snap.docs.slice(0, safeLimit) : snap.docs;
+
+    return {
+      items: pageDocs.map((d) => d.data() as T),
+      lastCursor: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null,
+      hasMore,
+    };
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+    if (isMissingIndexError(error) && !params.cursor) {
+      const fallbackSnap = await getDocs(
+        query(collection(db, params.collectionName), where('userId', '==', params.uid), limit(safeLimit)),
+      );
+      const sorted = fallbackSnap.docs
+        .map((d) => d.data() as T & Record<string, unknown>)
+        .sort((a, b) => {
+          const diff = timestampToMillis(b[params.orderField]) - timestampToMillis(a[params.orderField]);
+          return dir === 'desc' ? diff : -diff;
+        });
+      return {
+        items: sorted,
+        lastCursor: null,
+        hasMore: false,
+      };
+    }
+    handleFirestoreError(error, OperationType.LIST, params.collectionName);
   }
 }
 
-export async function listUserAnalyses(uid: string, maxItems = 50): Promise<AnalysisRecord[]> {
-  const path = 'analyses';
+export async function getProblemById(problemId: string): Promise<ProblemRecord | null> {
+  const path = `problems/${problemId}`;
   try {
-    const q = query(collection(db, path), where('userId', '==', uid), limit(maxItems));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => d.data() as AnalysisRecord)
-      .sort((a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt));
+    const snap = await getDoc(doc(db, 'problems', problemId));
+    return snap.exists() ? (snap.data() as ProblemRecord) : null;
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+    handleFirestoreError(error, OperationType.GET, path);
   }
+}
+
+export async function listUserProblems(uid: string, maxItems = 25): Promise<ProblemRecord[]> {
+  const page = await runOrderedPaginatedQuery<ProblemRecord>({
+    collectionName: 'problems',
+    uid,
+    orderField: 'createdAt',
+    direction: 'desc',
+    pageSize: maxItems,
+  });
+  return page.items;
+}
+
+export async function listUserAnalysesPage(
+  uid: string,
+  options: {
+    pageSize?: number;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    direction?: 'asc' | 'desc';
+  } = {},
+): Promise<PaginatedResult<AnalysisRecord>> {
+  return runOrderedPaginatedQuery<AnalysisRecord>({
+    collectionName: 'analyses',
+    uid,
+    orderField: 'createdAt',
+    direction: options.direction ?? 'desc',
+    pageSize: options.pageSize ?? 25,
+    cursor: options.cursor,
+  });
+}
+
+export async function listUserAnalyses(uid: string, maxItems = 25): Promise<AnalysisRecord[]> {
+  const page = await listUserAnalysesPage(uid, { pageSize: maxItems });
+  return page.items;
 }
 
 export async function deleteAnalysisRecord(analysisId: string): Promise<void> {
@@ -267,36 +419,66 @@ export async function deleteAnalysisRecord(analysisId: string): Promise<void> {
   }
 }
 
+export async function listUserConversationsPage(
+  uid: string,
+  options: {
+    pageSize?: number;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    direction?: 'asc' | 'desc';
+  } = {},
+): Promise<PaginatedResult<ConversationRecord>> {
+  return runOrderedPaginatedQuery<ConversationRecord>({
+    collectionName: 'conversations',
+    uid,
+    orderField: 'updatedAt',
+    direction: options.direction ?? 'desc',
+    pageSize: options.pageSize ?? 25,
+    cursor: options.cursor,
+  });
+}
+
 export async function listUserConversations(
   uid: string,
-  maxItems = 40,
+  maxItems = 25,
 ): Promise<ConversationRecord[]> {
-  const path = 'conversations';
-  try {
-    const q = query(collection(db, path), where('userId', '==', uid), limit(maxItems));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => d.data() as ConversationRecord)
-      .sort((a, b) => timestampToMillis(b.updatedAt) - timestampToMillis(a.updatedAt));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  const page = await listUserConversationsPage(uid, { pageSize: maxItems });
+  return page.items;
 }
 
 export async function listConversationMessages(
   conversationId: string,
-  maxItems = 100,
-): Promise<ChatMessage[]> {
+  maxItems = 150,
+): Promise<{ messages: ChatMessage[]; hasOlder: boolean }> {
   const path = `conversations/${conversationId}/messages`;
+  const safeLimit = clampPageSize(maxItems, 150, 200);
   try {
     const q = query(
       collection(db, 'conversations', conversationId, 'messages'),
-      orderBy('createdAt', 'asc'),
-      limit(maxItems),
+      orderBy('createdAt', 'desc'),
+      orderBy(documentId(), 'desc'),
+      limit(safeLimit + 1),
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as ChatMessage);
+    const hasOlder = snap.docs.length > safeLimit;
+    const recentDocs = hasOlder ? snap.docs.slice(0, safeLimit) : snap.docs;
+    const messages = recentDocs.map((d) => d.data() as ChatMessage).reverse();
+    return { messages, hasOlder };
   } catch (error) {
+    if (isMissingIndexError(error)) {
+      const fallbackSnap = await getDocs(
+        query(
+          collection(db, 'conversations', conversationId, 'messages'),
+          orderBy('createdAt', 'desc'),
+          limit(safeLimit + 1),
+        ),
+      );
+      const hasOlder = fallbackSnap.docs.length > safeLimit;
+      const recentDocs = hasOlder ? fallbackSnap.docs.slice(0, safeLimit) : fallbackSnap.docs;
+      return {
+        messages: recentDocs.map((d) => d.data() as ChatMessage).reverse(),
+        hasOlder,
+      };
+    }
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
@@ -312,6 +494,7 @@ export async function appendChatTurnToFirestore(params: {
   conversationId: string;
   userMessage: ChatMessage;
   assistantMessage: ChatMessage;
+  totalMessageCount: number;
 }> {
   const isNew = !params.conversationId;
   const conversationId = params.conversationId || makeId('conv');
@@ -323,7 +506,19 @@ export async function appendChatTurnToFirestore(params: {
     const batch = writeBatch(db);
     const convRef = doc(db, 'conversations', conversationId);
     const preview = clampString(params.assistantText.replace(/\s+/g, ' '), 280);
-    const nextCount = (params.existingMessageCount ?? 0) + 2;
+
+    let currentCount = params.existingMessageCount ?? 0;
+    if (!isNew) {
+      const convSnap = await getDoc(convRef);
+      if (convSnap.exists()) {
+        const storedCount = (convSnap.data() as ConversationRecord).messageCount;
+        if (typeof storedCount === 'number' && Number.isFinite(storedCount)) {
+          currentCount = Math.max(currentCount, storedCount);
+        }
+      }
+    }
+
+    const nextCount = currentCount + 2;
 
     if (isNew) {
       batch.set(convRef, {
@@ -368,11 +563,20 @@ export async function appendChatTurnToFirestore(params: {
     batch.set(assistantMsgRef, assistantDoc);
     await batch.commit();
 
-    const nowMs = Date.now();
+    const [savedUserSnap, savedAssistantSnap] = await Promise.all([
+      getDoc(userMsgRef),
+      getDoc(assistantMsgRef),
+    ]);
+
     return {
       conversationId,
-      userMessage: { ...userDoc, createdAt: nowMs },
-      assistantMessage: { ...assistantDoc, createdAt: nowMs + 1 },
+      userMessage: savedUserSnap.exists()
+        ? (savedUserSnap.data() as ChatMessage)
+        : ({ ...userDoc, createdAt: Timestamp.now() } as ChatMessage),
+      assistantMessage: savedAssistantSnap.exists()
+        ? (savedAssistantSnap.data() as ChatMessage)
+        : ({ ...assistantDoc, createdAt: Timestamp.now() } as ChatMessage),
+      totalMessageCount: nextCount,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -382,32 +586,48 @@ export async function appendChatTurnToFirestore(params: {
 export async function deleteConversationRecord(conversationId: string): Promise<void> {
   const path = `conversations/${conversationId}`;
   try {
-    const msgSnap = await getDocs(
-      query(collection(db, 'conversations', conversationId, 'messages'), limit(200)),
-    );
-    const batch = writeBatch(db);
-    msgSnap.docs.forEach((m) => batch.delete(m.ref));
-    batch.delete(doc(db, 'conversations', conversationId));
-    await batch.commit();
+    while (true) {
+      const msgSnap = await getDocs(
+        query(collection(db, 'conversations', conversationId, 'messages'), limit(400)),
+      );
+      if (msgSnap.empty) break;
+
+      const batch = writeBatch(db);
+      msgSnap.docs.forEach((m) => batch.delete(m.ref));
+      await batch.commit();
+
+      if (msgSnap.size < 400) break;
+    }
+
+    await deleteDoc(doc(db, 'conversations', conversationId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
+export async function listSavedSolutionsPage(
+  uid: string,
+  options: {
+    pageSize?: number;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+  } = {},
+): Promise<PaginatedResult<SavedSolutionRecord>> {
+  return runOrderedPaginatedQuery<SavedSolutionRecord>({
+    collectionName: 'savedSolutions',
+    uid,
+    orderField: 'createdAt',
+    direction: 'desc',
+    pageSize: options.pageSize ?? 25,
+    cursor: options.cursor,
+  });
+}
+
 export async function listSavedSolutions(
   uid: string,
-  maxItems = 60,
+  maxItems = 25,
 ): Promise<SavedSolutionRecord[]> {
-  const path = 'savedSolutions';
-  try {
-    const q = query(collection(db, path), where('userId', '==', uid), limit(maxItems));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => d.data() as SavedSolutionRecord)
-      .sort((a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  const page = await listSavedSolutionsPage(uid, { pageSize: maxItems });
+  return page.items;
 }
 
 export async function createSavedSolution(params: {
@@ -420,6 +640,7 @@ export async function createSavedSolution(params: {
   const solutionId = makeId('sol');
   const path = `savedSolutions/${solutionId}`;
   try {
+    const docRef = doc(db, 'savedSolutions', solutionId);
     const payload = {
       solutionId,
       userId: params.uid,
@@ -429,8 +650,11 @@ export async function createSavedSolution(params: {
       sourceType: params.sourceType,
       createdAt: serverTimestamp(),
     };
-    await setDoc(doc(db, 'savedSolutions', solutionId), payload);
-    return { ...payload, createdAt: Date.now() };
+    await setDoc(docRef, payload);
+    const savedSnap = await getDoc(docRef);
+    return savedSnap.exists()
+      ? (savedSnap.data() as SavedSolutionRecord)
+      : ({ ...payload, createdAt: Timestamp.now() } as SavedSolutionRecord);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }

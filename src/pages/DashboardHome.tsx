@@ -7,25 +7,28 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { formatUserFriendlyError } from '../services/firebase';
 import {
   formatTimestamp,
+  getDashboardStats,
   listSavedSolutions,
   listUserAnalyses,
-  listUserConversations,
-  listUserProblems,
+  type DashboardStats,
 } from '../services/firestoreService';
 import type {
   AnalysisRecord,
   AppRoute,
-  ConversationRecord,
-  ProblemRecord,
   SavedSolutionRecord,
 } from '../types/novexa';
 
 interface DashboardHomeProps {
+  refreshKey?: number;
   onNavigate: (route: AppRoute) => void;
   onOpenAnalysis: (analysis: AnalysisRecord) => void;
-  onStartSuggestedPrompt: (prompt: string, target: 'assistant' | 'analyzer') => void;
+  onStartSuggestedPrompt: (
+    prompt: string,
+    target: 'assistant' | 'analyzer' | 'recommendations',
+  ) => void;
 }
 
 const SUGGESTED_ACTIONS = [
@@ -51,6 +54,7 @@ const SUGGESTED_ACTIONS = [
 ];
 
 export function DashboardHome({
+  refreshKey = 0,
   onNavigate,
   onOpenAnalysis,
   onStartSuggestedPrompt,
@@ -59,10 +63,14 @@ export function DashboardHome({
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [problems, setProblems] = useState<ProblemRecord[]>([]);
-  const [analyses, setAnalyses] = useState<AnalysisRecord[]>([]);
-  const [conversations, setConversations] = useState<ConversationRecord[]>([]);
-  const [savedSolutions, setSavedSolutions] = useState<SavedSolutionRecord[]>([]);
+  const [stats, setStats] = useState<DashboardStats>({
+    totalProblems: 0,
+    totalAnalyses: 0,
+    totalConversations: 0,
+    totalSavedSolutions: 0,
+  });
+  const [recentAnalyses, setRecentAnalyses] = useState<AnalysisRecord[]>([]);
+  const [recentSaved, setRecentSaved] = useState<SavedSolutionRecord[]>([]);
 
   useEffect(() => {
     if (!user) return;
@@ -72,21 +80,19 @@ export function DashboardHome({
       setLoading(true);
       setError(null);
       try {
-        const [p, a, c, s] = await Promise.all([
-          listUserProblems(user!.uid, 30),
-          listUserAnalyses(user!.uid, 30),
-          listUserConversations(user!.uid, 30),
-          listSavedSolutions(user!.uid, 30),
+        const [aggStats, analysesList, savedList] = await Promise.all([
+          getDashboardStats(user!.uid),
+          listUserAnalyses(user!.uid, 5),
+          listSavedSolutions(user!.uid, 3),
         ]);
         if (!cancelled) {
-          setProblems(p);
-          setAnalyses(a);
-          setConversations(c);
-          setSavedSolutions(s);
+          setStats(aggStats);
+          setRecentAnalyses(analysesList);
+          setRecentSaved(savedList);
         }
       } catch (err) {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Unable to load dashboard activity.');
+          setError(formatUserFriendlyError(err, 'Unable to load dashboard activity.'));
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -97,12 +103,10 @@ export function DashboardHome({
     return () => {
       cancelled = true;
     };
-  }, [user]);
+  }, [user, refreshKey]);
 
   const firstName =
     (profile?.name || user?.displayName || user?.email?.split('@')[0] || 'there').split(' ')[0];
-
-  const totalSolutionsCount = analyses.reduce((acc, a) => acc + (a.solutions?.length ?? 0), 0);
 
   return (
     <div className="space-y-8">
@@ -150,7 +154,7 @@ export function DashboardHome({
         </div>
       )}
 
-      {/* Metrics Row */}
+      {/* Lifetime Aggregate Metrics Row */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {loading ? (
           Array.from({ length: 4 }).map((_, idx) => (
@@ -166,25 +170,25 @@ export function DashboardHome({
           <>
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1126] p-5">
               <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Problems Analyzed
+                Total Analyses
               </p>
               <p className="font-display text-3xl font-bold text-slate-900 dark:text-white mt-2 tabular-nums">
-                {analyses.length}
+                {stats.totalAnalyses}
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
-                {problems.length} logged problem statements
+                {stats.totalProblems} logged problem statements
               </p>
             </div>
 
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1126] p-5">
               <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Solutions Generated
+                Total Problems Logged
               </p>
               <p className="font-display text-3xl font-bold text-slate-900 dark:text-white mt-2 tabular-nums">
-                {totalSolutionsCount}
+                {stats.totalProblems}
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Structured candidate options
+                Structured diagnostic entries
               </p>
             </div>
 
@@ -193,7 +197,7 @@ export function DashboardHome({
                 AI Conversations
               </p>
               <p className="font-display text-3xl font-bold text-slate-900 dark:text-white mt-2 tabular-nums">
-                {conversations.length}
+                {stats.totalConversations}
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                 Saved dialogue threads
@@ -205,7 +209,7 @@ export function DashboardHome({
                 Saved Bookmarks
               </p>
               <p className="font-display text-3xl font-bold text-slate-900 dark:text-white mt-2 tabular-nums">
-                {savedSolutions.length}
+                {stats.totalSavedSolutions}
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                 Ready-to-reuse playbooks
@@ -221,10 +225,10 @@ export function DashboardHome({
           <div className="flex items-center justify-between mb-5">
             <div>
               <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                Recent Problem History
+                Recent Problem Analyses
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Revisit your latest structured analyses
+                Latest 5 structured breakdowns from your archive
               </p>
             </div>
             <button
@@ -245,7 +249,7 @@ export function DashboardHome({
                 />
               ))}
             </div>
-          ) : analyses.length === 0 ? (
+          ) : recentAnalyses.length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 p-8 text-center">
               <BrainCircuit className="h-8 w-8 text-slate-400 mx-auto mb-3" />
               <p className="text-sm font-medium text-slate-900 dark:text-white">
@@ -266,7 +270,7 @@ export function DashboardHome({
             </div>
           ) : (
             <div className="divide-y divide-slate-200 dark:divide-slate-800/80">
-              {analyses.slice(0, 5).map((item) => (
+              {recentAnalyses.map((item) => (
                 <button
                   key={item.analysisId}
                   type="button"
@@ -308,13 +312,7 @@ export function DashboardHome({
                 <button
                   key={action.title}
                   type="button"
-                  onClick={() => {
-                    if (action.target === 'recommendations') {
-                      onNavigate('recommendations');
-                    } else {
-                      onStartSuggestedPrompt(action.prompt, action.target);
-                    }
-                  }}
+                  onClick={() => onStartSuggestedPrompt(action.prompt, action.target)}
                   className="w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-4 text-left hover:border-indigo-500/50 transition-colors cursor-pointer"
                 >
                   <div className="flex items-center justify-between gap-3">
@@ -345,13 +343,13 @@ export function DashboardHome({
               </button>
             </div>
 
-            {savedSolutions.length === 0 ? (
+            {recentSaved.length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                 Bookmark useful AI replies or analyses to access them quickly here.
               </p>
             ) : (
               <div className="space-y-2.5">
-                {savedSolutions.slice(0, 3).map((sol) => (
+                {recentSaved.map((sol) => (
                   <button
                     key={sol.solutionId}
                     type="button"

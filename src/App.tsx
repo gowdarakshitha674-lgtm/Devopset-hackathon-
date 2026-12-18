@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { NovexaMark } from './components/NovexaLogo';
@@ -14,6 +14,7 @@ import { ProblemAnalyzerPage } from './pages/ProblemAnalyzerPage';
 import { ProfileSettingsPage } from './pages/ProfileSettingsPage';
 import { RecommendationsPage } from './pages/RecommendationsPage';
 import { SavedSolutionsPage } from './pages/SavedSolutionsPage';
+import { formatUserFriendlyError } from './services/firebase';
 import type {
   AnalysisRecord,
   AppRoute,
@@ -38,6 +39,7 @@ function NovexaAppShell() {
 
   const [route, setRoute] = useState<AppRoute>('landing');
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [workspaceRefreshKey, setWorkspaceRefreshKey] = useState(0);
 
   const [selectedAnalysis, setSelectedAnalysis] = useState<AnalysisRecord | null>(null);
   const [assistantInitialPrompt, setAssistantInitialPrompt] = useState<string | undefined>(
@@ -54,6 +56,22 @@ function NovexaAppShell() {
 
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+
+  const bumpWorkspaceRefresh = useCallback(() => {
+    setWorkspaceRefreshKey((k) => k + 1);
+  }, []);
+
+  const handleClearInitialPrompt = useCallback(() => {
+    setAssistantInitialPrompt(undefined);
+  }, []);
+
+  const handleClearInitialAnalyzerDraft = useCallback(() => {
+    setAnalyzerInitialDraft(undefined);
+  }, []);
+
+  const handleClearRecommendationDraft = useCallback(() => {
+    setRecommendationDraft(null);
+  }, []);
 
   // Route guard: redirect authenticated users away from auth page, and protect workspace routes
   useEffect(() => {
@@ -75,15 +93,17 @@ function NovexaAppShell() {
   }
 
   const handleConfirmLogout = async () => {
+    if (loggingOut) return;
     setLoggingOut(true);
     try {
       await logout();
       setRoute('landing');
       setSelectedAnalysis(null);
       setActiveConversationId(null);
+      setRecommendationDraft(null);
       showToast('Signed out successfully.', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to sign out.', 'error');
+      showToast(formatUserFriendlyError(err, 'Failed to sign out.'), 'error');
     } finally {
       setLoggingOut(false);
       setLogoutConfirmOpen(false);
@@ -120,10 +140,13 @@ function NovexaAppShell() {
         profile={profile}
         userEmail={user.email || ''}
         onNavigate={(nextRoute) => setRoute(nextRoute)}
-        onRequestLogout={() => setLogoutConfirmOpen(true)}
+        onRequestLogout={() => {
+          if (!loggingOut) setLogoutConfirmOpen(true);
+        }}
       >
         {route === 'dashboard' && (
           <DashboardHome
+            refreshKey={workspaceRefreshKey}
             onNavigate={(next) => setRoute(next)}
             onOpenAnalysis={(analysis) => {
               setSelectedAnalysis(analysis);
@@ -134,6 +157,14 @@ function NovexaAppShell() {
                 setActiveConversationId(null);
                 setAssistantInitialPrompt(prompt);
                 setRoute('assistant');
+              } else if (target === 'recommendations') {
+                setRecommendationDraft({
+                  title: 'Build vs. Buy Decision',
+                  description: prompt,
+                  category: 'Business',
+                  priority: 'High',
+                });
+                setRoute('recommendations');
               } else {
                 setAnalyzerInitialDraft(prompt);
                 setRoute('analyzer');
@@ -146,7 +177,8 @@ function NovexaAppShell() {
           <AiAssistantPage
             initialPrompt={assistantInitialPrompt}
             initialConversationId={activeConversationId}
-            onClearInitialPrompt={() => setAssistantInitialPrompt(undefined)}
+            onClearInitialPrompt={handleClearInitialPrompt}
+            onDataChanged={bumpWorkspaceRefresh}
           />
         )}
 
@@ -154,24 +186,27 @@ function NovexaAppShell() {
           <ProblemAnalyzerPage
             selectedAnalysis={selectedAnalysis}
             initialProblemDraft={analyzerInitialDraft}
-            onClearInitialDraft={() => setAnalyzerInitialDraft(undefined)}
+            onClearInitialDraft={handleClearInitialAnalyzerDraft}
             onSelectAnalysis={(analysis) => setSelectedAnalysis(analysis)}
             onSendToRecommendations={(payload) => {
               setRecommendationDraft(payload);
               setRoute('recommendations');
             }}
+            onDataChanged={bumpWorkspaceRefresh}
           />
         )}
 
         {route === 'recommendations' && (
           <RecommendationsPage
             initialDraft={recommendationDraft}
-            onClearDraft={() => setRecommendationDraft(null)}
+            onClearDraft={handleClearRecommendationDraft}
+            onDataChanged={bumpWorkspaceRefresh}
           />
         )}
 
         {route === 'history' && (
           <HistoryPage
+            refreshKey={workspaceRefreshKey}
             onOpenAnalysis={(analysis) => {
               setSelectedAnalysis(analysis);
               setRoute('analyzer');
@@ -180,15 +215,24 @@ function NovexaAppShell() {
               setActiveConversationId(convId);
               setRoute('assistant');
             }}
+            onDataChanged={bumpWorkspaceRefresh}
           />
         )}
 
-        {route === 'saved' && <SavedSolutionsPage />}
+        {route === 'saved' && (
+          <SavedSolutionsPage
+            refreshKey={workspaceRefreshKey}
+            onDataChanged={bumpWorkspaceRefresh}
+          />
+        )}
 
         {(route === 'profile' || route === 'settings') && (
           <ProfileSettingsPage
             section={route}
-            onRequestLogout={() => setLogoutConfirmOpen(true)}
+            loggingOut={loggingOut}
+            onRequestLogout={() => {
+              if (!loggingOut) setLogoutConfirmOpen(true);
+            }}
           />
         )}
       </DashboardLayout>
@@ -200,7 +244,9 @@ function NovexaAppShell() {
         confirmLabel="Logout"
         loading={loggingOut}
         onConfirm={() => void handleConfirmLogout()}
-        onCancel={() => setLogoutConfirmOpen(false)}
+        onCancel={() => {
+          if (!loggingOut) setLogoutConfirmOpen(false);
+        }}
       />
     </>
   );

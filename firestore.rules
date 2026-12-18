@@ -44,6 +44,24 @@ service cloud.firestore {
       return priority in ['Low', 'Medium', 'High', 'Critical'];
     }
 
+    function isValidSolutionItem(sol) {
+      return sol is map
+        && sol.keys().hasAll(['title', 'approach', 'pros', 'cons', 'effort', 'difficulty'])
+        && sol.keys().hasOnly(['title', 'approach', 'pros', 'cons', 'effort', 'difficulty'])
+        && sol.title is string
+        && sol.title.size() >= 1
+        && sol.title.size() <= 200
+        && sol.approach is string
+        && sol.approach.size() <= 1500
+        && sol.pros is list
+        && sol.pros.size() <= 6
+        && sol.cons is list
+        && sol.cons.size() <= 6
+        && sol.effort is string
+        && sol.effort.size() <= 100
+        && sol.difficulty in ['Low', 'Medium', 'High'];
+    }
+
     function isValidUserProfile(data) {
       return data.userId is string
         && isValidId(data.userId)
@@ -99,10 +117,11 @@ service cloud.firestore {
         && data.challenges.size() >= 1
         && data.challenges.size() <= 20
         && data.challenges[0] is string
+        && data.challenges[0].size() <= 600
         && data.solutions is list
         && data.solutions.size() >= 1
         && data.solutions.size() <= 15
-        && data.solutions[0] is map
+        && isValidSolutionItem(data.solutions[0])
         && data.recommendedSolution is string
         && data.recommendedSolution.size() >= 1
         && data.recommendedSolution.size() <= 4000
@@ -110,6 +129,7 @@ service cloud.firestore {
         && data.actionPlan.size() >= 1
         && data.actionPlan.size() <= 25
         && data.actionPlan[0] is string
+        && data.actionPlan[0].size() <= 600
         && data.expectedOutcome is string
         && data.expectedOutcome.size() >= 1
         && data.expectedOutcome.size() <= 4000

@@ -5,14 +5,17 @@ import {
   Copy,
   RotateCcw,
   Sparkles,
+  Square,
 } from 'lucide-react';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { analyzeProblemRequest } from '../services/apiService';
+import { formatUserFriendlyError } from '../services/firebase';
 import {
   createSavedSolution,
   formatTimestamp,
+  getProblemById,
   saveProblemAndAnalysis,
 } from '../services/firestoreService';
 import {
@@ -34,6 +37,7 @@ interface ProblemAnalyzerPageProps {
     category: ProblemCategory;
     priority: PriorityLevel;
   }) => void;
+  onDataChanged?: () => void;
 }
 
 export function ProblemAnalyzerPage({
@@ -42,6 +46,7 @@ export function ProblemAnalyzerPage({
   onClearInitialDraft,
   onSelectAnalysis,
   onSendToRecommendations,
+  onDataChanged,
 }: ProblemAnalyzerPageProps) {
   const { user } = useAuth();
   const { showToast } = useToast();
@@ -50,24 +55,85 @@ export function ProblemAnalyzerPage({
   const [description, setDescription] = useState('');
   const [category, setCategory] = useState<ProblemCategory>('Technology');
   const [priority, setPriority] = useState<PriorityLevel>('High');
+  const [hydratedAnalysisDescription, setHydratedAnalysisDescription] = useState('');
 
   const [analyzing, setAnalyzing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [savingBookmark, setSavingBookmark] = useState(false);
 
+  const analyzeAbortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (analyzeAbortRef.current) {
+        analyzeAbortRef.current.abort();
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (initialProblemDraft) {
+      if (analyzeAbortRef.current) {
+        analyzeAbortRef.current.abort();
+        analyzeAbortRef.current = null;
+      }
+      setAnalyzing(false);
       setTitle(initialProblemDraft.slice(0, 120));
       setDescription(initialProblemDraft);
+      setHydratedAnalysisDescription('');
+      setErrorMsg(null);
       onSelectAnalysis(null);
       onClearInitialDraft?.();
     }
   }, [initialProblemDraft, onClearInitialDraft, onSelectAnalysis]);
 
+  useEffect(() => {
+    if (!selectedAnalysis) {
+      setHydratedAnalysisDescription('');
+      return;
+    }
+
+    let cancelled = false;
+    setTitle(selectedAnalysis.problemTitle);
+    setCategory(selectedAnalysis.category);
+    setPriority(selectedAnalysis.priority);
+
+    async function loadOriginalProblem() {
+      try {
+        const problem = await getProblemById(selectedAnalysis!.problemId);
+        if (!cancelled && problem) {
+          setDescription(problem.description);
+          setHydratedAnalysisDescription(problem.description);
+        }
+      } catch {
+        if (!cancelled) {
+          setHydratedAnalysisDescription(selectedAnalysis!.summary);
+        }
+      }
+    }
+
+    void loadOriginalProblem();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedAnalysis]);
+
+  const handleCancelAnalysis = () => {
+    if (analyzeAbortRef.current) {
+      analyzeAbortRef.current.abort();
+      analyzeAbortRef.current = null;
+    }
+    setAnalyzing(false);
+  };
+
   const handleAnalyze = async (e: FormEvent) => {
     e.preventDefault();
-    if (!user) return;
+    if (!user || analyzing) return;
     setErrorMsg(null);
 
     if (title.trim().length < 3) {
@@ -79,36 +145,57 @@ export function ProblemAnalyzerPage({
       return;
     }
 
+    const controller = new AbortController();
+    analyzeAbortRef.current = controller;
+    const submittedDesc = description.trim();
+    const submittedTitle = title.trim();
+
     setAnalyzing(true);
     try {
       const aiResult = await analyzeProblemRequest({
-        title: title.trim(),
-        description: description.trim(),
+        title: submittedTitle,
+        description: submittedDesc,
         category,
         priority,
+        signal: controller.signal,
       });
+
+      if (controller.signal.aborted) return;
 
       const saved = await saveProblemAndAnalysis({
         uid: user.uid,
-        title: title.trim(),
-        description: description.trim(),
+        title: submittedTitle,
+        description: submittedDesc,
         category,
         priority,
         analysis: aiResult,
       });
 
+      if (controller.signal.aborted) return;
+
+      setHydratedAnalysisDescription(submittedDesc);
       onSelectAnalysis(saved.analysis);
+      onDataChanged?.();
       showToast('Problem analyzed and saved to your history.', 'success');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to analyze problem.';
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
+      const msg = formatUserFriendlyError(err, 'Failed to analyze problem.');
       setErrorMsg(msg);
       showToast(msg, 'error');
     } finally {
+      if (analyzeAbortRef.current === controller) {
+        analyzeAbortRef.current = null;
+      }
       setAnalyzing(false);
     }
   };
 
   const buildPlainTextSummary = (analysis: AnalysisRecord): string => {
+    const challenges = analysis.challenges ?? [];
+    const solutions = analysis.solutions ?? [];
+    const actionPlan = analysis.actionPlan ?? [];
     return [
       `NOVEXA Problem Analysis: ${analysis.problemTitle}`,
       `Category: ${analysis.category} | Priority: ${analysis.priority}`,
@@ -117,18 +204,18 @@ export function ProblemAnalyzerPage({
       '',
       `2. Root Cause Analysis\n${analysis.rootCause}`,
       '',
-      `3. Key Challenges\n${analysis.challenges.map((c, i) => `${i + 1}. ${c}`).join('\n')}`,
+      `3. Key Challenges\n${challenges.map((c, i) => `${i + 1}. ${c}`).join('\n')}`,
       '',
-      `4. Possible Solutions\n${analysis.solutions
+      `4. Possible Solutions\n${solutions
         .map(
           (s, i) =>
-            `${i + 1}. ${s.title} (${s.difficulty} difficulty · ${s.effort})\n   Approach: ${s.approach}\n   Pros: ${s.pros.join('; ')}\n   Cons: ${s.cons.join('; ')}`,
+            `${i + 1}. ${s.title} (${s.difficulty} difficulty · ${s.effort})\n   Approach: ${s.approach}\n   Pros: ${(s.pros ?? []).join('; ')}\n   Cons: ${(s.cons ?? []).join('; ')}`,
         )
         .join('\n')}`,
       '',
       `5. Recommended Solution\n${analysis.recommendedSolution}`,
       '',
-      `6. Step-by-Step Action Plan\n${analysis.actionPlan.map((step, i) => `${i + 1}. ${step}`).join('\n')}`,
+      `6. Step-by-Step Action Plan\n${actionPlan.map((step, i) => `${i + 1}. ${step}`).join('\n')}`,
       '',
       `7. Expected Outcome\n${analysis.expectedOutcome}`,
     ].join('\n');
@@ -140,14 +227,20 @@ export function ProblemAnalyzerPage({
       await navigator.clipboard.writeText(buildPlainTextSummary(selectedAnalysis));
       setCopied(true);
       showToast('Full analysis copied to clipboard.', 'success');
-      window.setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 2000);
     } catch {
       showToast('Could not copy analysis.', 'error');
     }
   };
 
   const handleSaveBookmark = async () => {
-    if (!selectedAnalysis || !user) return;
+    if (!selectedAnalysis || !user || savingBookmark) return;
     setSavingBookmark(true);
     try {
       await createSavedSolution({
@@ -157,9 +250,10 @@ export function ProblemAnalyzerPage({
         category: selectedAnalysis.category,
         sourceType: 'analysis',
       });
+      onDataChanged?.();
       showToast('Analysis saved to your Saved Solutions.', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to save solution.', 'error');
+      showToast(formatUserFriendlyError(err, 'Failed to save solution.'), 'error');
     } finally {
       setSavingBookmark(false);
     }
@@ -178,13 +272,15 @@ export function ProblemAnalyzerPage({
               Enter the challenge details to generate a seven-part diagnostic and execution plan.
             </p>
           </div>
-          {selectedAnalysis && (
+          {selectedAnalysis && !analyzing && (
             <button
               type="button"
               onClick={() => {
                 onSelectAnalysis(null);
                 setTitle('');
                 setDescription('');
+                setHydratedAnalysisDescription('');
+                setErrorMsg(null);
               }}
               className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
@@ -217,10 +313,11 @@ export function ProblemAnalyzerPage({
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
+                disabled={analyzing}
                 maxLength={200}
                 required
                 placeholder="e.g., High API p95 latency during batch imports"
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-4 py-2.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-4 py-2.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
               />
             </div>
 
@@ -235,7 +332,8 @@ export function ProblemAnalyzerPage({
                 id="problem-category"
                 value={category}
                 onChange={(e) => setCategory(e.target.value as ProblemCategory)}
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                disabled={analyzing}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none disabled:opacity-60"
               >
                 {PROBLEM_CATEGORIES.map((cat) => (
                   <option key={cat} value={cat}>
@@ -256,7 +354,8 @@ export function ProblemAnalyzerPage({
                 id="problem-priority"
                 value={priority}
                 onChange={(e) => setPriority(e.target.value as PriorityLevel)}
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                disabled={analyzing}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none disabled:opacity-60"
               >
                 {PRIORITY_LEVELS.map((p) => (
                   <option key={p} value={p}>
@@ -279,14 +378,25 @@ export function ProblemAnalyzerPage({
               rows={4}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
+              disabled={analyzing}
               maxLength={8000}
               required
               placeholder="Include context, constraints, symptoms observed, what you have tried so far, and your target outcome..."
-              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-4 py-3 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-4 py-3 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
             />
           </div>
 
-          <div className="flex justify-end">
+          <div className="flex justify-end gap-3">
+            {analyzing && (
+              <button
+                type="button"
+                onClick={handleCancelAnalysis}
+                className="inline-flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Square className="h-3.5 w-3.5" />
+                Cancel
+              </button>
+            )}
             <button
               type="submit"
               disabled={analyzing}
@@ -359,7 +469,10 @@ export function ProblemAnalyzerPage({
                 onClick={() =>
                   onSendToRecommendations({
                     title: selectedAnalysis.problemTitle,
-                    description: description || selectedAnalysis.summary,
+                    description:
+                      hydratedAnalysisDescription ||
+                      description.trim() ||
+                      selectedAnalysis.summary,
                     category: selectedAnalysis.category,
                     priority: selectedAnalysis.priority,
                   })
@@ -373,7 +486,6 @@ export function ProblemAnalyzerPage({
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* 1. Problem Summary */}
             <article className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1126] p-6">
               <p className="text-xs font-mono text-indigo-600 dark:text-cyan-400 mb-1.5">01</p>
               <h4 className="font-display text-base font-semibold text-slate-900 dark:text-white mb-2.5">
@@ -384,7 +496,6 @@ export function ProblemAnalyzerPage({
               </p>
             </article>
 
-            {/* 2. Root Cause Analysis */}
             <article className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1126] p-6">
               <p className="text-xs font-mono text-indigo-600 dark:text-cyan-400 mb-1.5">02</p>
               <h4 className="font-display text-base font-semibold text-slate-900 dark:text-white mb-2.5">
@@ -395,14 +506,13 @@ export function ProblemAnalyzerPage({
               </p>
             </article>
 
-            {/* 3. Key Challenges */}
             <article className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1126] p-6">
               <p className="text-xs font-mono text-indigo-600 dark:text-cyan-400 mb-1.5">03</p>
               <h4 className="font-display text-base font-semibold text-slate-900 dark:text-white mb-3">
                 Key Challenges
               </h4>
               <ul className="space-y-2 text-sm text-slate-700 dark:text-slate-300 list-disc pl-5">
-                {selectedAnalysis.challenges.map((challenge, i) => (
+                {(selectedAnalysis.challenges ?? []).map((challenge, i) => (
                   <li key={i} className="leading-relaxed">
                     {challenge}
                   </li>
@@ -410,7 +520,6 @@ export function ProblemAnalyzerPage({
               </ul>
             </article>
 
-            {/* 5. Recommended Solution */}
             <article className="rounded-2xl border border-indigo-500/35 bg-indigo-50/40 dark:bg-indigo-950/25 p-6">
               <p className="text-xs font-mono text-indigo-600 dark:text-cyan-400 mb-1.5">05</p>
               <h4 className="font-display text-base font-semibold text-slate-900 dark:text-white mb-2.5">
@@ -422,14 +531,13 @@ export function ProblemAnalyzerPage({
             </article>
           </div>
 
-          {/* 4. Possible Solutions */}
           <article className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1126] p-6">
             <p className="text-xs font-mono text-indigo-600 dark:text-cyan-400 mb-1.5">04</p>
             <h4 className="font-display text-base font-semibold text-slate-900 dark:text-white mb-4">
               Possible Solutions
             </h4>
             <div className="divide-y divide-slate-200 dark:divide-slate-800">
-              {selectedAnalysis.solutions.map((sol, idx) => (
+              {(selectedAnalysis.solutions ?? []).map((sol, idx) => (
                 <div key={idx} className="py-4 first:pt-0 last:pb-0">
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                     <h5 className="text-sm font-semibold text-slate-900 dark:text-white">
@@ -448,7 +556,7 @@ export function ProblemAnalyzerPage({
                         Advantages
                       </p>
                       <ul className="list-disc pl-4 space-y-1 text-slate-600 dark:text-slate-300">
-                        {sol.pros.map((pro, pIdx) => (
+                        {(sol.pros ?? []).map((pro, pIdx) => (
                           <li key={pIdx}>{pro}</li>
                         ))}
                       </ul>
@@ -458,7 +566,7 @@ export function ProblemAnalyzerPage({
                         Tradeoffs
                       </p>
                       <ul className="list-disc pl-4 space-y-1 text-slate-600 dark:text-slate-300">
-                        {sol.cons.map((con, cIdx) => (
+                        {(sol.cons ?? []).map((con, cIdx) => (
                           <li key={cIdx}>{con}</li>
                         ))}
                       </ul>
@@ -470,14 +578,13 @@ export function ProblemAnalyzerPage({
           </article>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* 6. Step-by-Step Action Plan */}
             <article className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1126] p-6">
               <p className="text-xs font-mono text-indigo-600 dark:text-cyan-400 mb-1.5">06</p>
               <h4 className="font-display text-base font-semibold text-slate-900 dark:text-white mb-3">
                 Step-by-Step Action Plan
               </h4>
               <ol className="space-y-2.5 text-sm text-slate-700 dark:text-slate-300 list-decimal pl-5">
-                {selectedAnalysis.actionPlan.map((step, i) => (
+                {(selectedAnalysis.actionPlan ?? []).map((step, i) => (
                   <li key={i} className="leading-relaxed">
                     {step}
                   </li>
@@ -485,7 +592,6 @@ export function ProblemAnalyzerPage({
               </ol>
             </article>
 
-            {/* 7. Expected Outcome */}
             <article className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1126] p-6">
               <p className="text-xs font-mono text-indigo-600 dark:text-cyan-400 mb-1.5">07</p>
               <h4 className="font-display text-base font-semibold text-slate-900 dark:text-white mb-2.5">

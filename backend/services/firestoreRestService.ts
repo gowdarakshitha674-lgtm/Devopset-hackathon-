@@ -65,37 +65,72 @@ function decodeDoc(doc: { name?: string; fields?: Record<string, FirestoreValue>
   return out;
 }
 
+export class FirestoreRestError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'FirestoreRestError';
+    this.status = status;
+  }
+}
+
+function clampLimit(limitCount: number): number {
+  if (!Number.isFinite(limitCount)) return 25;
+  return Math.min(Math.max(1, Math.floor(limitCount)), 100);
+}
+
 export async function runUserQuery(
   idToken: string,
   collectionId: string,
   uid: string,
   limitCount = 50,
+  orderByField = 'createdAt',
 ): Promise<Record<string, unknown>[]> {
   const baseUrl = getFirestoreBaseUrl();
-  const response = await fetch(`${baseUrl}:runQuery`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      structuredQuery: {
-        from: [{ collectionId }],
-        where: {
-          fieldFilter: {
-            field: { fieldPath: 'userId' },
-            op: 'EQUAL',
-            value: { stringValue: uid },
-          },
+  const safeLimit = clampLimit(limitCount);
+
+  const executeQuery = async (withOrder: boolean) => {
+    const structuredQuery: Record<string, unknown> = {
+      from: [{ collectionId }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'userId' },
+          op: 'EQUAL',
+          value: { stringValue: uid },
         },
-        limit: limitCount,
       },
-    }),
-  });
+      limit: safeLimit,
+    };
+
+    if (withOrder) {
+      structuredQuery.orderBy = [
+        { field: { fieldPath: orderByField }, direction: 'DESCENDING' },
+        { field: { fieldPath: '__name__' }, direction: 'DESCENDING' },
+      ];
+    }
+
+    return fetch(`${baseUrl}:runQuery`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ structuredQuery }),
+    });
+  };
+
+  let response = await executeQuery(true);
+  if (response.status === 400) {
+    // Fallback if composite index is absent on Standard Edition
+    response = await executeQuery(false);
+  }
 
   if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Firestore query failed (${response.status}): ${errText}`);
+    console.error(`Firestore REST query error (${response.status}) on ${collectionId}`);
+    if (response.status === 403 || response.status === 401) {
+      throw new FirestoreRestError(403, 'You are not authorized to read these records.');
+    }
+    throw new FirestoreRestError(502, 'Unable to load records from the database.');
   }
 
   const rows = (await response.json()) as Array<{
@@ -148,11 +183,28 @@ export async function createDocWithServerTimestamp(
   });
 
   if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Firestore write failed (${response.status}): ${errText}`);
+    console.error(`Firestore REST write error (${response.status}) on ${collectionId}`);
+    if (response.status === 403 || response.status === 401) {
+      throw new FirestoreRestError(403, 'You are not authorized to save this record.');
+    }
+    if (response.status === 409) {
+      throw new FirestoreRestError(409, 'A record with this identifier already exists.');
+    }
+    throw new FirestoreRestError(502, 'Unable to save record to the database.');
   }
 
-  return { id: docId, ...fields };
+  const result = (await response.json().catch(() => ({}))) as {
+    writeResults?: Array<{ updateTime?: string }>;
+  };
+  const serverTime = result.writeResults?.[0]?.updateTime ?? null;
+
+  const out: Record<string, unknown> = { id: docId, ...fields };
+  if (serverTime) {
+    for (const field of timestampFields) {
+      out[field] = serverTime;
+    }
+  }
+  return out;
 }
 
 export async function deleteUserDoc(
@@ -161,15 +213,37 @@ export async function deleteUserDoc(
   docId: string,
 ): Promise<void> {
   const baseUrl = getFirestoreBaseUrl();
-  const response = await fetch(`${baseUrl}/${encodeURIComponent(collectionId)}/${encodeURIComponent(docId)}`, {
+  const docUrl = `${baseUrl}/${encodeURIComponent(collectionId)}/${encodeURIComponent(docId)}`;
+
+  const checkResponse = await fetch(docUrl, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+    },
+  });
+
+  if (checkResponse.status === 404) {
+    throw new FirestoreRestError(404, 'Record not found.');
+  }
+  if (checkResponse.status === 403 || checkResponse.status === 401) {
+    throw new FirestoreRestError(403, 'You are not authorized to delete this record.');
+  }
+  if (!checkResponse.ok) {
+    throw new FirestoreRestError(502, 'Unable to verify record ownership before deletion.');
+  }
+
+  const deleteResponse = await fetch(docUrl, {
     method: 'DELETE',
     headers: {
       Authorization: `Bearer ${idToken}`,
     },
   });
 
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Firestore delete failed (${response.status}): ${errText}`);
+  if (!deleteResponse.ok) {
+    console.error(`Firestore REST delete error (${deleteResponse.status}) on ${collectionId}`);
+    if (deleteResponse.status === 403 || deleteResponse.status === 401) {
+      throw new FirestoreRestError(403, 'You are not authorized to delete this record.');
+    }
+    throw new FirestoreRestError(502, 'Unable to delete record from the database.');
   }
 }

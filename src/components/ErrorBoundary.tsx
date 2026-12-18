@@ -1,5 +1,6 @@
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { formatUserFriendlyError } from '../services/firebase';
 
 interface Props {
   children: ReactNode;
@@ -14,20 +15,20 @@ export class ErrorBoundary extends Component<Props, State> {
   state: State = { hasError: false, message: '' };
 
   static getDerivedStateFromError(error: Error): State {
-    let displayMessage = error.message || 'An unexpected error occurred.';
-    try {
-      const parsed = JSON.parse(error.message) as { error?: string; operationType?: string };
-      if (parsed.error) {
-        displayMessage = `Database ${parsed.operationType ?? 'operation'} failed: ${parsed.error}`;
-      }
-    } catch {
-      // Keep raw error message
-    }
-    return { hasError: true, message: displayMessage };
+    return {
+      hasError: true,
+      message: formatUserFriendlyError(
+        error,
+        'An unexpected error occurred while rendering this view. Please reload the application.',
+      ),
+    };
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error('ErrorBoundary caught:', error, info);
+    console.error('ErrorBoundary caught UI error:', {
+      name: error.name,
+      componentStack: info.componentStack,
+    });
   }
 
   render() {
@@ -47,7 +48,7 @@ export class ErrorBoundary extends Component<Props, State> {
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-indigo-500 transition-colors"
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-indigo-500 transition-colors cursor-pointer"
             >
               <RefreshCw className="h-4 w-4" />
               Reload Application

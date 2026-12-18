@@ -2,16 +2,19 @@ import { LogOut, Moon, Save, Sun, User as UserIcon } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { formatUserFriendlyError } from '../services/firebase';
 import { formatTimestamp } from '../services/firestoreService';
 import type { ThemePreference } from '../types/novexa';
 
 interface ProfileSettingsPageProps {
   section: 'profile' | 'settings';
+  loggingOut?: boolean;
   onRequestLogout: () => void;
 }
 
 export function ProfileSettingsPage({
   section,
+  loggingOut = false,
   onRequestLogout,
 }: ProfileSettingsPageProps) {
   const { user, profile, theme, updateUserSettings } = useAuth();
@@ -19,38 +22,51 @@ export function ProfileSettingsPage({
 
   const [name, setName] = useState(profile?.name || user?.displayName || '');
   const [selectedTheme, setSelectedTheme] = useState<ThemePreference>(theme);
-  const [saving, setSaving] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [savingTheme, setSavingTheme] = useState(false);
 
   useEffect(() => {
     setName(profile?.name || user?.displayName || '');
     setSelectedTheme(profile?.themePreference || theme);
   }, [profile, user, theme]);
 
+  const isBusy = savingProfile || savingTheme;
+
   const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault();
-    if (name.trim().length < 2) {
+    if (isBusy) return;
+
+    const trimmedName = name.trim();
+    if (trimmedName.length < 2) {
       showToast('Display name must be at least 2 characters.', 'error');
       return;
     }
 
-    setSaving(true);
+    setSavingProfile(true);
     try {
-      await updateUserSettings({ name: name.trim(), themePreference: selectedTheme });
+      await updateUserSettings({ name: trimmedName, themePreference: selectedTheme });
       showToast('Profile and preferences saved.', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to update profile.', 'error');
+      showToast(formatUserFriendlyError(err, 'Failed to update profile.'), 'error');
     } finally {
-      setSaving(false);
+      setSavingProfile(false);
     }
   };
 
   const handleThemeSwitch = async (nextTheme: ThemePreference) => {
+    if (isBusy || nextTheme === selectedTheme) return;
+
+    const previousTheme = selectedTheme;
     setSelectedTheme(nextTheme);
+    setSavingTheme(true);
     try {
       await updateUserSettings({ themePreference: nextTheme });
       showToast(`Theme switched to ${nextTheme === 'dark' ? 'Dark Navy' : 'Light'} mode.`, 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Could not persist theme setting.', 'error');
+      setSelectedTheme(previousTheme);
+      showToast(formatUserFriendlyError(err, 'Could not persist theme setting.'), 'error');
+    } finally {
+      setSavingTheme(false);
     }
   };
 
@@ -84,10 +100,11 @@ export function ProfileSettingsPage({
                 id="profile-name"
                 type="text"
                 value={name}
+                disabled={savingProfile}
                 onChange={(e) => setName(e.target.value)}
                 maxLength={120}
                 required
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-4 py-2.5 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-4 py-2.5 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none disabled:opacity-60"
               />
             </div>
 
@@ -124,11 +141,11 @@ export function ProfileSettingsPage({
           <div className="flex justify-end pt-2">
             <button
               type="submit"
-              disabled={saving}
+              disabled={isBusy}
               className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 transition-colors disabled:opacity-60 cursor-pointer whitespace-nowrap"
             >
               <Save className="h-4 w-4" />
-              {saving ? 'Saving...' : 'Save Changes'}
+              {savingProfile ? 'Saving...' : 'Save Changes'}
             </button>
           </div>
         </form>
@@ -145,8 +162,9 @@ export function ProfileSettingsPage({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <button
             type="button"
+            disabled={isBusy}
             onClick={() => void handleThemeSwitch('dark')}
-            className={`flex items-center gap-3 rounded-xl border p-4 text-left transition-colors cursor-pointer ${
+            className={`flex items-center gap-3 rounded-xl border p-4 text-left transition-colors disabled:opacity-60 cursor-pointer ${
               selectedTheme === 'dark'
                 ? 'border-indigo-500 bg-indigo-600/10 dark:bg-indigo-500/15'
                 : 'border-slate-200 dark:border-slate-800 hover:border-slate-400'
@@ -165,8 +183,9 @@ export function ProfileSettingsPage({
 
           <button
             type="button"
+            disabled={isBusy}
             onClick={() => void handleThemeSwitch('light')}
-            className={`flex items-center gap-3 rounded-xl border p-4 text-left transition-colors cursor-pointer ${
+            className={`flex items-center gap-3 rounded-xl border p-4 text-left transition-colors disabled:opacity-60 cursor-pointer ${
               selectedTheme === 'light'
                 ? 'border-indigo-500 bg-indigo-600/10'
                 : 'border-slate-200 dark:border-slate-800 hover:border-slate-400'
@@ -194,11 +213,12 @@ export function ProfileSettingsPage({
         </div>
         <button
           type="button"
+          disabled={loggingOut}
           onClick={onRequestLogout}
-          className="inline-flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-sm font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 transition-colors cursor-pointer whitespace-nowrap"
+          className="inline-flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-sm font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 transition-colors disabled:opacity-60 cursor-pointer whitespace-nowrap"
         >
           <LogOut className="h-4 w-4" />
-          Logout
+          {loggingOut ? 'Signing out...' : 'Logout'}
         </button>
       </section>
     </div>

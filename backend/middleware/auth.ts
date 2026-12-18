@@ -22,7 +22,7 @@ export async function requireAuth(
   }
 
   const token = authHeader.slice('Bearer '.length).trim();
-  if (!token || token.length > 8192) {
+  if (!token || token.length < 20 || token.length > 8192) {
     res.status(401).json({ error: 'Invalid authentication token.' });
     return;
   }
@@ -37,7 +37,11 @@ export async function requireAuth(
     req.idToken = token;
     next();
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Token verification failed';
-    res.status(401).json({ error: `Session expired or invalid: ${message}` });
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code: unknown }).code)
+        : 'auth/invalid-token';
+    console.warn(`Token verification rejected (${code})`);
+    res.status(401).json({ error: 'Your session has expired or is invalid. Please sign in again.' });
   }
 }

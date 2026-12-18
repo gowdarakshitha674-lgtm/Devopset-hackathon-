@@ -1,14 +1,16 @@
-import { ArrowRight, BrainCircuit, MessageSquare, Search, Trash2 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import type { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
+import { ArrowRight, BrainCircuit, Info, MessageSquare, Search, Trash2 } from 'lucide-react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { formatUserFriendlyError } from '../services/firebase';
 import {
   deleteAnalysisRecord,
   deleteConversationRecord,
   formatTimestamp,
-  listUserAnalyses,
-  listUserConversations,
+  listUserAnalysesPage,
+  listUserConversationsPage,
   timestampToMillis,
 } from '../services/firestoreService';
 import {
@@ -18,11 +20,20 @@ import {
 } from '../types/novexa';
 
 interface HistoryPageProps {
+  refreshKey?: number;
   onOpenAnalysis: (analysis: AnalysisRecord) => void;
   onOpenConversation: (conversationId: string) => void;
+  onDataChanged?: () => void;
 }
 
-export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageProps) {
+const HISTORY_PAGE_SIZE = 25;
+
+export function HistoryPage({
+  refreshKey = 0,
+  onOpenAnalysis,
+  onOpenConversation,
+  onDataChanged,
+}: HistoryPageProps) {
   const { user } = useAuth();
   const { showToast } = useToast();
 
@@ -30,8 +41,17 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
   const [analyses, setAnalyses] = useState<AnalysisRecord[]>([]);
   const [conversations, setConversations] = useState<ConversationRecord[]>([]);
 
+  const [analysesHasMore, setAnalysesHasMore] = useState(false);
+  const [convsHasMore, setConvsHasMore] = useState(false);
+  const [loadingMoreAnalyses, setLoadingMoreAnalyses] = useState(false);
+  const [loadingMoreConvs, setLoadingMoreConvs] = useState(false);
+
+  const analysesCursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const convsCursorRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+
   const [tab, setTab] = useState<'all' | 'analyses' | 'conversations'>('all');
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest');
 
@@ -43,37 +63,102 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      setAnalyses([]);
+      setConversations([]);
+      setAnalysesHasMore(false);
+      setConvsHasMore(false);
+      analysesCursorRef.current = null;
+      convsCursorRef.current = null;
+      setLoading(false);
+      return;
+    }
+
+    const uid = user.uid;
     let cancelled = false;
 
-    async function loadAll() {
+    async function loadInitialPages() {
       setLoading(true);
+      analysesCursorRef.current = null;
+      convsCursorRef.current = null;
+      const direction = sortOrder === 'newest' ? 'desc' : 'asc';
+
       try {
-        const [a, c] = await Promise.all([
-          listUserAnalyses(user!.uid, 50),
-          listUserConversations(user!.uid, 50),
+        const [analysesPage, convsPage] = await Promise.all([
+          listUserAnalysesPage(uid, { pageSize: HISTORY_PAGE_SIZE, direction }),
+          listUserConversationsPage(uid, { pageSize: HISTORY_PAGE_SIZE, direction }),
         ]);
+
         if (!cancelled) {
-          setAnalyses(a);
-          setConversations(c);
+          setAnalyses(analysesPage.items);
+          analysesCursorRef.current = analysesPage.lastCursor;
+          setAnalysesHasMore(analysesPage.hasMore);
+
+          setConversations(convsPage.items);
+          convsCursorRef.current = convsPage.lastCursor;
+          setConvsHasMore(convsPage.hasMore);
         }
       } catch (err) {
         if (!cancelled) {
-          showToast(err instanceof Error ? err.message : 'Failed to load history.', 'error');
+          showToast(formatUserFriendlyError(err, 'Failed to load history.'), 'error');
         }
       } finally {
         if (!cancelled) setLoading(false);
       }
     }
 
-    void loadAll();
+    void loadInitialPages();
     return () => {
       cancelled = true;
     };
-  }, [user, showToast]);
+  }, [user, sortOrder, refreshKey, showToast]);
+
+  const handleLoadMoreAnalyses = async () => {
+    if (!user || loadingMoreAnalyses || !analysesHasMore) return;
+    setLoadingMoreAnalyses(true);
+    try {
+      const page = await listUserAnalysesPage(user.uid, {
+        pageSize: HISTORY_PAGE_SIZE,
+        cursor: analysesCursorRef.current,
+        direction: sortOrder === 'newest' ? 'desc' : 'asc',
+      });
+      setAnalyses((prev) => {
+        const existingIds = new Set(prev.map((a) => a.analysisId));
+        return [...prev, ...page.items.filter((item) => !existingIds.has(item.analysisId))];
+      });
+      analysesCursorRef.current = page.lastCursor;
+      setAnalysesHasMore(page.hasMore);
+    } catch (err) {
+      showToast(formatUserFriendlyError(err, 'Failed to load more analyses.'), 'error');
+    } finally {
+      setLoadingMoreAnalyses(false);
+    }
+  };
+
+  const handleLoadMoreConversations = async () => {
+    if (!user || loadingMoreConvs || !convsHasMore) return;
+    setLoadingMoreConvs(true);
+    try {
+      const page = await listUserConversationsPage(user.uid, {
+        pageSize: HISTORY_PAGE_SIZE,
+        cursor: convsCursorRef.current,
+        direction: sortOrder === 'newest' ? 'desc' : 'asc',
+      });
+      setConversations((prev) => {
+        const existingIds = new Set(prev.map((c) => c.conversationId));
+        return [...prev, ...page.items.filter((item) => !existingIds.has(item.conversationId))];
+      });
+      convsCursorRef.current = page.lastCursor;
+      setConvsHasMore(page.hasMore);
+    } catch (err) {
+      showToast(formatUserFriendlyError(err, 'Failed to load more conversations.'), 'error');
+    } finally {
+      setLoadingMoreConvs(false);
+    }
+  };
 
   const filteredAnalyses = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return analyses
       .filter((item) => {
         if (categoryFilter !== 'ALL' && item.category !== categoryFilter) return false;
@@ -88,11 +173,11 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
         const diff = timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt);
         return sortOrder === 'newest' ? diff : -diff;
       });
-  }, [analyses, search, categoryFilter, sortOrder]);
+  }, [analyses, deferredSearch, categoryFilter, sortOrder]);
 
   const filteredConversations = useMemo(() => {
     if (categoryFilter !== 'ALL') return [];
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return conversations
       .filter((conv) => {
         if (!q) return true;
@@ -105,10 +190,10 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
         const diff = timestampToMillis(b.updatedAt) - timestampToMillis(a.updatedAt);
         return sortOrder === 'newest' ? diff : -diff;
       });
-  }, [conversations, search, categoryFilter, sortOrder]);
+  }, [conversations, deferredSearch, categoryFilter, sortOrder]);
 
   const confirmDelete = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || deleting) return;
     setDeleting(true);
     try {
       if (deleteTarget.type === 'analysis') {
@@ -120,8 +205,9 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
         setConversations((prev) => prev.filter((c) => c.conversationId !== deleteTarget.id));
         showToast('Conversation deleted from history.', 'success');
       }
+      onDataChanged?.();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Delete failed.', 'error');
+      showToast(formatUserFriendlyError(err, 'Delete failed.'), 'error');
     } finally {
       setDeleting(false);
       setDeleteTarget(null);
@@ -130,6 +216,7 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
 
   const showAnalyses = tab === 'all' || tab === 'analyses';
   const showConversations = tab === 'all' || tab === 'conversations';
+  const hasActiveSearch = deferredSearch.trim().length > 0;
 
   return (
     <div className="space-y-6">
@@ -177,7 +264,11 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search by title or keyword..."
+              placeholder={
+                analysesHasMore || convsHasMore
+                  ? 'Search loaded history by title or keyword...'
+                  : 'Search by title or keyword...'
+              }
               className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] pl-10 pr-4 py-2 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none"
             />
           </div>
@@ -210,6 +301,13 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
             </select>
           </div>
         </div>
+
+        {hasActiveSearch && (analysesHasMore || convsHasMore) && (
+          <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+            Search filters the currently loaded records. Load more entries below if you are looking
+            for older history.
+          </p>
+        )}
       </section>
 
       {loading ? (
@@ -272,6 +370,7 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
                         </button>
                         <button
                           type="button"
+                          disabled={deleting}
                           onClick={() =>
                             setDeleteTarget({
                               type: 'analysis',
@@ -279,7 +378,7 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
                               title: item.problemTitle,
                             })
                           }
-                          className="rounded-xl border border-slate-200 dark:border-slate-700 p-2 text-slate-400 hover:text-rose-500 transition-colors cursor-pointer"
+                          className="rounded-xl border border-slate-200 dark:border-slate-700 p-2 text-slate-400 hover:text-rose-500 transition-colors disabled:opacity-50 cursor-pointer"
                           aria-label={`Delete analysis ${item.problemTitle}`}
                         >
                           <Trash2 className="h-4 w-4" />
@@ -287,6 +386,19 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+
+              {analysesHasMore && (
+                <div className="mt-5 pt-4 border-t border-slate-200 dark:border-slate-800 flex justify-center">
+                  <button
+                    type="button"
+                    disabled={loadingMoreAnalyses}
+                    onClick={() => void handleLoadMoreAnalyses()}
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-60 cursor-pointer"
+                  >
+                    {loadingMoreAnalyses ? 'Loading more...' : 'Load More Analyses'}
+                  </button>
                 </div>
               )}
             </section>
@@ -301,9 +413,26 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
                 </h3>
               </div>
 
-              {filteredConversations.length === 0 ? (
+              {categoryFilter !== 'ALL' ? (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#060918] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 text-xs sm:text-sm text-slate-600 dark:text-slate-300">
+                    <Info className="h-4 w-4 text-indigo-500 mt-0.5 shrink-0" />
+                    <span>
+                      Conversations do not carry category tags, so filtering by{' '}
+                      <strong>{categoryFilter}</strong> applies only to Problem Analyses.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCategoryFilter('ALL')}
+                    className="self-start sm:self-auto rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-indigo-600 dark:text-cyan-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    Reset Category Filter
+                  </button>
+                </div>
+              ) : filteredConversations.length === 0 ? (
                 <p className="text-sm text-slate-500 dark:text-slate-400 py-4">
-                  No conversations match your current filters.
+                  No conversations match your current search.
                 </p>
               ) : (
                 <div className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -339,6 +468,7 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
                         </button>
                         <button
                           type="button"
+                          disabled={deleting}
                           onClick={() =>
                             setDeleteTarget({
                               type: 'conversation',
@@ -346,7 +476,7 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
                               title: conv.title,
                             })
                           }
-                          className="rounded-xl border border-slate-200 dark:border-slate-700 p-2 text-slate-400 hover:text-rose-500 transition-colors cursor-pointer"
+                          className="rounded-xl border border-slate-200 dark:border-slate-700 p-2 text-slate-400 hover:text-rose-500 transition-colors disabled:opacity-50 cursor-pointer"
                           aria-label={`Delete conversation ${conv.title}`}
                         >
                           <Trash2 className="h-4 w-4" />
@@ -354,6 +484,19 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+
+              {categoryFilter === 'ALL' && convsHasMore && (
+                <div className="mt-5 pt-4 border-t border-slate-200 dark:border-slate-800 flex justify-center">
+                  <button
+                    type="button"
+                    disabled={loadingMoreConvs}
+                    onClick={() => void handleLoadMoreConversations()}
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-60 cursor-pointer"
+                  >
+                    {loadingMoreConvs ? 'Loading more...' : 'Load More Conversations'}
+                  </button>
                 </div>
               )}
             </section>
@@ -369,7 +512,9 @@ export function HistoryPage({ onOpenAnalysis, onOpenConversation }: HistoryPageP
         danger
         loading={deleting}
         onConfirm={() => void confirmDelete()}
-        onCancel={() => setDeleteTarget(null)}
+        onCancel={() => {
+          if (!deleting) setDeleteTarget(null);
+        }}
       />
     </div>
   );

@@ -58,8 +58,38 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  console.error(`Firestore ${operationType} failed at ${path ?? 'unknown'}:`, errInfo.error);
   throw new Error(JSON.stringify(errInfo));
+}
+
+export function formatUserFriendlyError(error: unknown, fallback: string): string {
+  if (!(error instanceof Error)) return fallback;
+
+  const raw = error.message;
+  try {
+    const parsed = JSON.parse(raw) as Partial<FirestoreErrorInfo>;
+    if (typeof parsed.error === 'string') {
+      const lower = parsed.error.toLowerCase();
+      if (lower.includes('permission') || lower.includes('insufficient')) {
+        return 'You do not have permission to access or modify this record.';
+      }
+      if (lower.includes('offline') || lower.includes('network') || lower.includes('unavailable')) {
+        return 'Unable to reach Cloud Firestore. Please check your connection and try again.';
+      }
+      if (lower.includes('quota')) {
+        return 'Daily database quota exceeded. Please try again later.';
+      }
+      return fallback;
+    }
+  } catch {
+    // Not a FirestoreErrorInfo JSON payload
+  }
+
+  const lower = raw.toLowerCase();
+  if (lower.includes('firebase:') || lower.includes('firestore') || lower.includes('permission-denied')) {
+    return fallback;
+  }
+  return raw || fallback;
 }
 
 async function testConnection() {

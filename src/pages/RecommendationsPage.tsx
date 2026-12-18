@@ -1,8 +1,9 @@
-import { BookmarkPlus, Compass, Info, Sparkles } from 'lucide-react';
-import { useEffect, useState, type FormEvent } from 'react';
+import { BookmarkCheck, BookmarkPlus, Compass, Info, Sparkles, Square } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { recommendSolutionsRequest } from '../services/apiService';
+import { formatUserFriendlyError } from '../services/firebase';
 import { createSavedSolution } from '../services/firestoreService';
 import {
   PRIORITY_LEVELS,
@@ -20,9 +21,18 @@ interface RecommendationsPageProps {
     priority: PriorityLevel;
   } | null;
   onClearDraft?: () => void;
+  onDataChanged?: () => void;
 }
 
-export function RecommendationsPage({ initialDraft, onClearDraft }: RecommendationsPageProps) {
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'AbortError' || err.message === 'Request aborted');
+}
+
+export function RecommendationsPage({
+  initialDraft,
+  onClearDraft,
+  onDataChanged,
+}: RecommendationsPageProps) {
   const { user } = useAuth();
   const { showToast } = useToast();
 
@@ -35,65 +45,131 @@ export function RecommendationsPage({ initialDraft, onClearDraft }: Recommendati
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<RecommendationPayload | null>(null);
+  const [bookmarkingIndex, setBookmarkingIndex] = useState<number | null>(null);
+  const [bookmarkedIndices, setBookmarkedIndices] = useState<Set<number>>(new Set());
+
+  const recAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      recAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (initialDraft) {
+      recAbortRef.current?.abort();
+      setLoading(false);
       setTitle(initialDraft.title);
       setDescription(initialDraft.description);
       setCategory(initialDraft.category);
       setPriority(initialDraft.priority);
+      setResult(null);
+      setErrorMsg(null);
+      setBookmarkedIndices(new Set());
       onClearDraft?.();
     }
   }, [initialDraft, onClearDraft]);
 
+  const clearStaleResult = () => {
+    if (result) {
+      setResult(null);
+      setBookmarkedIndices(new Set());
+    }
+    if (errorMsg) {
+      setErrorMsg(null);
+    }
+  };
+
+  const handleCancel = () => {
+    recAbortRef.current?.abort();
+    recAbortRef.current = null;
+    setLoading(false);
+    showToast('Recommendation request cancelled.', 'info');
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     setErrorMsg(null);
 
-    if (title.trim().length < 3) {
+    const trimmedTitle = title.trim();
+    const trimmedDescription = description.trim();
+    const trimmedConstraints = constraints.trim();
+
+    if (trimmedTitle.length < 3) {
       setErrorMsg('Please enter a problem title (at least 3 characters).');
       return;
     }
-    if (description.trim().length < 10) {
+    if (trimmedDescription.length < 10) {
       setErrorMsg('Please provide at least 10 characters describing the context.');
       return;
     }
 
+    recAbortRef.current?.abort();
+    const controller = new AbortController();
+    recAbortRef.current = controller;
+
     setLoading(true);
+    setBookmarkedIndices(new Set());
     try {
       const payload = await recommendSolutionsRequest({
-        title: title.trim(),
-        description: description.trim(),
+        title: trimmedTitle,
+        description: trimmedDescription,
         category,
         priority,
-        constraints: constraints.trim() || undefined,
+        constraints: trimmedConstraints || undefined,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
       setResult(payload);
       showToast('Smart recommendations generated.', 'success');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to generate recommendations.';
+      if (isAbortError(err) || controller.signal.aborted) {
+        return;
+      }
+      const msg = formatUserFriendlyError(err, 'Failed to generate recommendations.');
       setErrorMsg(msg);
       showToast(msg, 'error');
     } finally {
-      setLoading(false);
+      if (recAbortRef.current === controller) {
+        recAbortRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
-  const handleBookmarkAlternative = async (altTitle: string, body: string) => {
-    if (!user) return;
+  const handleBookmarkAlternative = async (index: number, altTitle: string, body: string) => {
+    if (!user || bookmarkingIndex !== null || bookmarkedIndices.has(index)) return;
+    setBookmarkingIndex(index);
     try {
       await createSavedSolution({
         uid: user.uid,
-        title: `${title || 'Recommendation'}: ${altTitle}`.slice(0, 200),
+        title: `${title.trim() || 'Recommendation'}: ${altTitle}`.slice(0, 200),
         content: body,
         category,
         sourceType: 'recommendation',
       });
+      setBookmarkedIndices((prev) => {
+        const next = new Set(prev);
+        next.add(index);
+        return next;
+      });
+      onDataChanged?.();
       showToast('Recommendation saved to bookmarks.', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to save bookmark.', 'error');
+      showToast(formatUserFriendlyError(err, 'Failed to save bookmark.'), 'error');
+    } finally {
+      setBookmarkingIndex(null);
     }
   };
+
+  const recommendedActions = Array.isArray(result?.recommendedActions)
+    ? result.recommendedActions
+    : [];
+  const alternativeSolutions = Array.isArray(result?.alternativeSolutions)
+    ? result.alternativeSolutions
+    : [];
 
   return (
     <div className="space-y-8">
@@ -130,11 +206,15 @@ export function RecommendationsPage({ initialDraft, onClearDraft }: Recommendati
                 id="rec-title"
                 type="text"
                 value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                disabled={loading}
+                onChange={(e) => {
+                  setTitle(e.target.value);
+                  clearStaleResult();
+                }}
                 maxLength={200}
                 required
                 placeholder="e.g., Choosing a caching architecture for multi-region traffic"
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-4 py-2.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-4 py-2.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
               />
             </div>
 
@@ -148,8 +228,12 @@ export function RecommendationsPage({ initialDraft, onClearDraft }: Recommendati
               <select
                 id="rec-category"
                 value={category}
-                onChange={(e) => setCategory(e.target.value as ProblemCategory)}
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                disabled={loading}
+                onChange={(e) => {
+                  setCategory(e.target.value as ProblemCategory);
+                  clearStaleResult();
+                }}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none disabled:opacity-60"
               >
                 {PROBLEM_CATEGORIES.map((cat) => (
                   <option key={cat} value={cat}>
@@ -169,8 +253,12 @@ export function RecommendationsPage({ initialDraft, onClearDraft }: Recommendati
               <select
                 id="rec-priority"
                 value={priority}
-                onChange={(e) => setPriority(e.target.value as PriorityLevel)}
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none"
+                disabled={loading}
+                onChange={(e) => {
+                  setPriority(e.target.value as PriorityLevel);
+                  clearStaleResult();
+                }}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-indigo-500 focus:outline-none disabled:opacity-60"
               >
                 {PRIORITY_LEVELS.map((p) => (
                   <option key={p} value={p}>
@@ -193,11 +281,15 @@ export function RecommendationsPage({ initialDraft, onClearDraft }: Recommendati
                 id="rec-description"
                 rows={4}
                 value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                disabled={loading}
+                onChange={(e) => {
+                  setDescription(e.target.value);
+                  clearStaleResult();
+                }}
                 maxLength={8000}
                 required
                 placeholder="Describe the situation, goals, and key stakeholders..."
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-4 py-3 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-4 py-3 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
               />
             </div>
 
@@ -212,15 +304,29 @@ export function RecommendationsPage({ initialDraft, onClearDraft }: Recommendati
                 id="rec-constraints"
                 rows={4}
                 value={constraints}
-                onChange={(e) => setConstraints(e.target.value)}
+                disabled={loading}
+                onChange={(e) => {
+                  setConstraints(e.target.value);
+                  clearStaleResult();
+                }}
                 maxLength={1500}
                 placeholder="e.g., 2-week timeline, team of 3 engineers, minimal recurring cost..."
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-4 py-3 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060918] px-4 py-3 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
               />
             </div>
           </div>
 
-          <div className="flex justify-end">
+          <div className="flex items-center justify-end gap-3">
+            {loading && (
+              <button
+                type="button"
+                onClick={handleCancel}
+                className="inline-flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-sm font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                Cancel
+              </button>
+            )}
             <button
               type="submit"
               disabled={loading}
@@ -261,7 +367,7 @@ export function RecommendationsPage({ initialDraft, onClearDraft }: Recommendati
               Recommended Actions
             </h3>
             <div className="divide-y divide-slate-200 dark:divide-slate-800">
-              {result.recommendedActions.map((item, idx) => (
+              {recommendedActions.map((item, idx) => (
                 <div key={idx} className="py-4 first:pt-0 last:pb-0">
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                     <p className="text-sm font-semibold text-slate-900 dark:text-white">
@@ -289,19 +395,28 @@ export function RecommendationsPage({ initialDraft, onClearDraft }: Recommendati
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              {result.alternativeSolutions.map((alt, idx) => {
+              {alternativeSolutions.map((alt, idx) => {
+                const pros = Array.isArray(alt.pros) ? alt.pros : [];
+                const cons = Array.isArray(alt.cons) ? alt.cons : [];
+                const requiredResources = Array.isArray(alt.requiredResources)
+                  ? alt.requiredResources
+                  : [];
+
                 const bookmarkBody = [
                   `Alternative Solution: ${alt.title}`,
                   `Difficulty: ${alt.difficultyLevel} · Effort: ${alt.estimatedEffort}`,
                   '',
                   alt.description,
                   '',
-                  `Advantages:\n${alt.pros.map((p) => `- ${p}`).join('\n')}`,
+                  `Advantages:\n${pros.map((p) => `- ${p}`).join('\n')}`,
                   '',
-                  `Disadvantages:\n${alt.cons.map((c) => `- ${c}`).join('\n')}`,
+                  `Disadvantages:\n${cons.map((c) => `- ${c}`).join('\n')}`,
                   '',
-                  `Required Resources:\n${alt.requiredResources.map((r) => `- ${r}`).join('\n')}`,
+                  `Required Resources:\n${requiredResources.map((r) => `- ${r}`).join('\n')}`,
                 ].join('\n');
+
+                const isBookmarked = bookmarkedIndices.has(idx);
+                const isSavingThis = bookmarkingIndex === idx;
 
                 return (
                   <article
@@ -327,7 +442,7 @@ export function RecommendationsPage({ initialDraft, onClearDraft }: Recommendati
                             Advantages
                           </p>
                           <ul className="list-disc pl-4 space-y-1 text-slate-600 dark:text-slate-300">
-                            {alt.pros.map((p, pIdx) => (
+                            {pros.map((p, pIdx) => (
                               <li key={pIdx}>{p}</li>
                             ))}
                           </ul>
@@ -338,7 +453,7 @@ export function RecommendationsPage({ initialDraft, onClearDraft }: Recommendati
                             Disadvantages
                           </p>
                           <ul className="list-disc pl-4 space-y-1 text-slate-600 dark:text-slate-300">
-                            {alt.cons.map((c, cIdx) => (
+                            {cons.map((c, cIdx) => (
                               <li key={cIdx}>{c}</li>
                             ))}
                           </ul>
@@ -349,7 +464,7 @@ export function RecommendationsPage({ initialDraft, onClearDraft }: Recommendati
                             Required Resources
                           </p>
                           <ul className="list-disc pl-4 space-y-1 text-slate-600 dark:text-slate-300">
-                            {alt.requiredResources.map((r, rIdx) => (
+                            {requiredResources.map((r, rIdx) => (
                               <li key={rIdx}>{r}</li>
                             ))}
                           </ul>
@@ -359,11 +474,20 @@ export function RecommendationsPage({ initialDraft, onClearDraft }: Recommendati
 
                     <button
                       type="button"
-                      onClick={() => void handleBookmarkAlternative(alt.title, bookmarkBody)}
-                      className="mt-5 w-full inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                      disabled={bookmarkingIndex !== null || isBookmarked}
+                      onClick={() => void handleBookmarkAlternative(idx, alt.title, bookmarkBody)}
+                      className="mt-5 w-full inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-60 cursor-pointer"
                     >
-                      <BookmarkPlus className="h-3.5 w-3.5" />
-                      Bookmark Solution
+                      {isBookmarked ? (
+                        <BookmarkCheck className="h-3.5 w-3.5 text-emerald-500" />
+                      ) : (
+                        <BookmarkPlus className="h-3.5 w-3.5" />
+                      )}
+                      {isSavingThis
+                        ? 'Saving...'
+                        : isBookmarked
+                          ? 'Saved to Vault'
+                          : 'Bookmark Solution'}
                     </button>
                   </article>
                 );
